@@ -1,0 +1,357 @@
+"""API JSON 模型。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+SortKey = Literal["default", "newest", "price_asc", "price_desc", "reduce"]
+
+
+class Item(BaseModel):
+    """搜索结果中的一件商品。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    title: str
+    price: float | None = None
+    price_text: str | None = None
+    location: str | None = None
+    image_url: str | None = None
+    url: str
+    category_id: str | None = None
+    tags: list[str] = Field(default_factory=list)
+
+
+class SearchResult(BaseModel):
+    """一次（或连续抓取多页后的）搜索结果。"""
+
+    keyword: str
+    page: int
+    page_size: int
+    pages_fetched: int = 1
+    total: int | None = None
+    has_more: bool = False
+    items: list[Item] = Field(default_factory=list)
+    fetched_at: datetime
+    elapsed_ms: int = 0
+
+
+class PriceSummary(BaseModel):
+    """一组商品的价格统计；只统计单值正数价格。"""
+
+    sample_size: int
+    used: int
+    missing: int
+    non_positive: int
+    currency: str = "CNY"
+    min: float | None = None
+    q1: float | None = None
+    median: float | None = None
+    q3: float | None = None
+    max: float | None = None
+    mean: float | None = None
+    iqr: float | None = None
+    lower_fence: float | None = None
+    upper_fence: float | None = None
+    below_ids: list[str] = Field(default_factory=list)
+    above_ids: list[str] = Field(default_factory=list)
+
+
+class GroupCount(BaseModel):
+    """按地点或标签分组后的计数。"""
+
+    name: str
+    count: int
+
+
+class SearchInsights(BaseModel):
+    """基于一次搜索/抓取实际返回样本的统计，不代表平台整体。"""
+
+    based_on: Literal["returned_items"] = "returned_items"
+    sample_size: int
+    truncated: bool = False
+    price: PriceSummary
+    locations: list[GroupCount] = Field(default_factory=list)
+    locations_other: int = 0
+    tags: list[GroupCount] = Field(default_factory=list)
+    tags_other: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
+class ListingPriceInsight(BaseModel):
+    current: float | None = None
+    original: float | None = None
+    saving: float | None = None
+    saving_percent: float | None = None
+    is_range: bool = False
+    range_min: float | None = None
+    range_max: float | None = None
+
+
+class ItemInsights(BaseModel):
+    """单件商品详情中的派生信息与数据缺口。"""
+
+    listing_age_days: int | None = None
+    created_at: datetime | None = None
+    price: ListingPriceInsight
+    description_chars: int
+    image_count: int
+    has_video: bool
+    attribute_count: int
+    tag_count: int
+    missing_fields: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class UnrankedPrice(BaseModel):
+    item_id: str
+    reason: str
+
+
+class PriceRankEntry(BaseModel):
+    rank: int
+    item_id: str
+    title: str
+    price: float
+
+
+class PriceSpread(BaseModel):
+    low_id: str
+    high_id: str
+    low: float
+    high: float
+    difference: float
+    percent: float | None = None
+
+
+class PriceComparison(BaseModel):
+    currency: str = "CNY"
+    ranking: list[PriceRankEntry] = Field(default_factory=list)
+    unranked: list[UnrankedPrice] = Field(default_factory=list)
+    spread: PriceSpread | None = None
+
+
+class AttributeRow(BaseModel):
+    name: str
+    values: dict[str, str | None]
+
+
+class AttributeComparison(BaseModel):
+    rows: list[AttributeRow] = Field(default_factory=list)
+    shared: list[str] = Field(default_factory=list)
+    differing: list[str] = Field(default_factory=list)
+    partial: list[str] = Field(default_factory=list)
+
+
+class FieldComparison(BaseModel):
+    field: str
+    label: str
+    values: dict[str, str | int | float | None]
+    present_count: int
+    all_equal: bool
+
+
+class ComparisonResult(BaseModel):
+    """多件商品的客观差异；不包含购买建议或真伪判断。"""
+
+    price: PriceComparison
+    attributes: AttributeComparison
+    fields: list[FieldComparison] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list)
+
+
+class SearchQuery(BaseModel):
+    keyword: str = Field(min_length=1, max_length=80)
+    page: int = Field(default=1, ge=1, le=50)
+    pages: int = Field(default=1, ge=1, le=5)
+    page_size: int = Field(default=30, ge=1, le=30)
+    sort: SortKey = "default"
+    min_price: float | None = Field(default=None, ge=0, le=100_000_000)
+    max_price: float | None = Field(default=None, ge=0, le=100_000_000)
+
+    @field_validator("keyword")
+    @classmethod
+    def _strip_keyword(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("关键词不能为空")
+        return value
+
+    @field_validator("max_price")
+    @classmethod
+    def _check_price_range(cls, value: float | None, info) -> float | None:
+        minimum = info.data.get("min_price")
+        if value is not None and minimum is not None and value < minimum:
+            raise ValueError("最高价不能低于最低价")
+        return value
+
+
+class DetailImage(BaseModel):
+    """商品详情中的一张图片。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    url: str
+    is_main: bool = False
+    width: int | None = None
+    height: int | None = None
+    type: int | None = None
+    photo_search_url: str | None = None
+
+
+class ItemAttribute(BaseModel):
+    """商品参数/属性，例如成色、品牌、型号。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    value: str
+    property_id: str | None = None
+    value_id: str | None = None
+
+
+class DetailBadge(BaseModel):
+    """卖家徽章/标签，保留文字、图标与链接。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    text: str | None = None
+    image_url: str | None = None
+    link: str | None = None
+
+
+class SellerInfo(BaseModel):
+    """商品详情页公开展示的卖家资料。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str | None = None
+    nick: str | None = None
+    avatar_url: str | None = None
+    city: str | None = None
+    publish_city: str | None = None
+    signature: str | None = None
+    summary: str | None = None
+    registered_days: int | None = None
+    sold_count: int | None = None
+    item_count: int | None = None
+    good_rate: str | None = None
+    good_review_count: int | None = None
+    default_review_count: int | None = None
+    bad_review_count: int | None = None
+    reply_rate: str | None = None
+    reply_interval: str | None = None
+    avg_reply_30d: float | None = None
+    last_visit: str | None = None
+    zhima_auth: bool | None = None
+    zhima_level: str | None = None
+    badges: list[DetailBadge] = Field(default_factory=list)
+    credit_badge: DetailBadge | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class ItemDetail(BaseModel):
+    """商品详情。字段以公开页面能拿到的信息为准，额外字段放在 extra。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    title: str
+    url: str
+    price: float | None = None
+    price_text: str | None = None
+    original_price: float | None = None
+    min_price: float | None = None
+    max_price: float | None = None
+    price_unit: str | None = None
+    price_note: str | None = None
+    promotion_name: str | None = None
+    promotion_desc: str | None = None
+    promotion_tag: str | None = None
+    promotion_price: float | None = None
+    shipping: str | None = None
+    quantity: int | None = None
+    sold_count: int | None = None
+    status: str | None = None
+    status_text: str | None = None
+    condition: str | None = None
+    desc_tag: str | None = None
+    location: str | None = None
+    category_id: str | None = None
+    description: str | None = None
+    images: list[DetailImage] = Field(default_factory=list)
+    video_url: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    attributes: list[ItemAttribute] = Field(default_factory=list)
+    browse_count: int | None = None
+    want_count: int | None = None
+    want_count_unit: str | None = None
+    collect_count: int | None = None
+    favor_count: int | None = None
+    interact_favor_count: int | None = None
+    appraisal_title: str | None = None
+    appraisal_description: str | None = None
+    appraisal_benefit: str | None = None
+    created_at: datetime | None = None
+    seller: SellerInfo = Field(default_factory=SellerInfo)
+    extra: dict[str, Any] = Field(default_factory=dict)
+    fetched_at: datetime
+
+
+class SessionStatus(BaseModel):
+    """展示给 GUI / MCP 的会话状态；不包含完整凭据。"""
+
+    authenticated: bool
+    has_cookies: bool
+    has_token: bool
+    user_id: str | None = None
+    token_masked: str | None = None
+    updated_at: datetime | None = None
+    source: str | None = None
+
+
+LoginState = Literal["idle", "launching", "waiting", "success", "error", "cancelled"]
+
+
+class LoginStatus(BaseModel):
+    state: LoginState = "idle"
+    message: str = ""
+    browser_open: bool = False
+
+
+VerifyState = Literal["idle", "launching", "waiting", "success", "error", "cancelled"]
+AutoVerifyState = Literal[
+    "disabled",
+    "watching",
+    "solving",
+    "solved",
+    "failed",
+    "unsupported",
+]
+
+
+class VerifyStatus(BaseModel):
+    """浏览器人机验证流程的状态。"""
+
+    state: VerifyState = "idle"
+    message: str = ""
+    browser_open: bool = False
+    item_id: str | None = None
+    auto_verify: bool = False
+    auto_state: AutoVerifyState = "disabled"
+    attempts: int = 0
+
+
+class LoginStartResponse(BaseModel):
+    status: LoginStatus
+
+
+class ImportCookieRequest(BaseModel):
+    text: str = Field(
+        min_length=1,
+        description="Cookie 字符串、Cookie 对象 JSON 或浏览器存储状态 JSON",
+    )

@@ -1,0 +1,11 @@
+- insert:
+    - id: mcp-server-xianyu-crawler
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: xianyu-crawler
+        transport: stdio
+        command: /home/aris/PycharmProjects/闲鱼爬虫/.venv/bin/python
+        args:
+          - /home/aris/PycharmProjects/闲鱼爬虫/main.py
+          - mcp
+        cwd: /home/aris/PycharmProjects/闲鱼爬虫

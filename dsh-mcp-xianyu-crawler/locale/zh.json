@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "闲鱼爬虫 MCP 服务器",
+    "description": "通过 stdio 连接本机闲鱼爬虫项目的 MCP 服务，提供 get_login_status、search_items、crawl_items、get_item_detail 工具。使用前请先运行 python main.py gui 启动 GUI 并登录闲鱼；登录凭据仅保存在本地会话文件中。"
+  }
+}

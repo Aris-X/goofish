@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="闲鱼商品搜索爬虫：浏览器登录、本地 GUI 与 MCP 服务">
+  <meta name="color-scheme" content="light">
+  <title>闲鱼商品爬虫</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.0">
+  <script defer src="/static/app.js?v=0.2.0"></script>
+</head>
+<body>
+  <div class="ambient ambient-a" aria-hidden="true"></div>
+  <div class="ambient ambient-b" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="闲鱼商品爬虫首页">
+        <span class="brand-mark" aria-hidden="true">闲</span>
+        <span class="brand-copy">
+          <strong>闲鱼商品爬虫</strong>
+          <small>登录抓取 · 本地存储 · MCP 就绪</small>
+        </span>
+      </a>
+      <div class="top-actions">
+        <a class="top-link" href="/api/docs" target="_blank" rel="noreferrer">API 文档</a>
+        <span id="statusPill" class="status-pill is-checking">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="statusText">检查登录状态…</span>
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="overview" aria-labelledby="heroTitle">
+      <div class="intro">
+        <p class="eyebrow"><span></span>XIANYU / GOOFISH CRAWLER</p>
+        <h1 id="heroTitle">把闲鱼上的好价，<br><em>变成结构化数据</em>。</h1>
+        <p class="intro-copy">
+          用你自己的账号在浏览器中完成登录，抓取关键词、价格与排序筛选后的商品列表。
+          会话只保存在本机，同一份登录态也可以接入 MCP 客户端。
+        </p>
+        <div class="feature-chips" aria-label="特性">
+          <span class="chip">仅本机监听</span>
+          <span class="chip">Cookie 不回显</span>
+          <span class="chip">默认请求节流</span>
+          <span class="chip">不绕过验证</span>
+        </div>
+      </div>
+
+      <aside class="card session-card" aria-labelledby="sessionTitle">
+        <div class="session-head">
+          <div>
+            <p class="label">登录会话</p>
+            <h2 id="sessionTitle" class="session-title">尚未登录</h2>
+          </div>
+          <span id="sessionBadge" class="badge">需要登录</span>
+        </div>
+        <p id="sessionMessage" class="session-message">
+          点击“登录闲鱼”，在弹出的独立浏览器窗口中扫码。程序只保存登录后的 Cookie。
+        </p>
+
+        <dl class="meta-grid">
+          <div>
+            <dt>用户 ID</dt>
+            <dd id="userId">—</dd>
+          </div>
+          <div>
+            <dt>令牌</dt>
+            <dd id="tokenValue">—</dd>
+          </div>
+          <div class="meta-wide">
+            <dt>最近更新</dt>
+            <dd id="sessionUpdated">—</dd>
+          </div>
+        </dl>
+
+        <div id="loginHint" class="login-hint" hidden aria-live="polite">
+          <span class="mini-spinner" aria-hidden="true"></span>
+          <p id="loginHintText"></p>
+        </div>
+
+        <div class="session-actions">
+          <button id="loginBtn" class="btn btn-primary" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm0 4a3.2 3.2 0 1 1-3.2 3.2A3.2 3.2 0 0 1 12 6Zm0 13.4a7.8 7.8 0 0 1-5.5-2.3 6.6 6.6 0 0 1 11 0 7.8 7.8 0 0 1-5.5 2.3Z" fill="currentColor"/></svg>
+            <span id="loginBtnText">登录闲鱼</span>
+          </button>
+          <button id="cancelLoginBtn" class="btn btn-outline-light" type="button" hidden>取消登录</button>
+          <button id="logoutBtn" class="btn btn-outline-light" type="button" hidden>清除会话</button>
+        </div>
+
+        <details id="cookieDetails" class="cookie-details">
+          <summary>无法打开浏览器？导入 Cookie</summary>
+          <p>
+            在已登录闲鱼的浏览器开发者工具中复制请求头里的 Cookie（需包含 <code>unb</code>），
+            或粘贴 Playwright storage state JSON。凭据仅保存在本机。
+          </p>
+          <label class="sr-only" for="cookieInput">Cookie 内容</label>
+          <textarea id="cookieInput" rows="4" spellcheck="false" placeholder="unb=...; cookie2=...; _m_h5_tk=..."></textarea>
+          <div class="cookie-actions">
+            <button id="importBtn" class="btn btn-dark" type="button">导入 Cookie</button>
+            <span class="fine-print">不会上传到任何第三方</span>
+          </div>
+        </details>
+      </aside>
+    </section>
+
+    <section class="card search-card" aria-labelledby="searchTitle">
+      <div class="section-head">
+        <div>
+          <p class="label">SEARCH</p>
+          <h2 id="searchTitle">搜索商品</h2>
+        </div>
+        <div class="export-actions" aria-label="导出结果">
+          <button id="exportJsonBtn" class="btn btn-small btn-quiet" type="button" disabled>导出 JSON</button>
+          <button id="exportCsvBtn" class="btn btn-small btn-quiet" type="button" disabled>导出 CSV</button>
+        </div>
+      </div>
+
+      <form id="searchForm" class="search-form" novalidate>
+        <div class="field field-keyword">
+          <label for="keyword">关键词</label>
+          <div class="input-shell">
+            <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="m21 21-4.35-4.35m2.35-5.65a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <input id="keyword" name="keyword" type="search" maxlength="80" autocomplete="off" placeholder="例如：iPhone 15 Pro 256G" required>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="sort">排序</label>
+          <select id="sort" name="sort">
+            <option value="default">综合</option>
+            <option value="newest">最新发布</option>
+            <option value="price_asc">价格从低到高</option>
+            <option value="price_desc">价格从高到低</option>
+            <option value="reduce">新降价</option>
+          </select>
+        </div>
+
+        <div class="field field-price">
+          <label for="minPrice">价格区间（元）</label>
+          <div class="price-range">
+            <input id="minPrice" name="minPrice" type="number" min="0" step="1" inputmode="decimal" placeholder="最低" aria-label="最低价">
+            <span aria-hidden="true">—</span>
+            <input id="maxPrice" name="maxPrice" type="number" min="0" step="1" inputmode="decimal" placeholder="最高" aria-label="最高价">
+          </div>
+        </div>
+
+        <button id="searchBtn" class="btn btn-primary search-btn" type="submit">
+          <span id="searchBtnText">开始抓取</span>
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </form>
+
+      <div class="quick-row">
+        <span>试试：</span>
+        <button class="quick-tag" type="button" data-keyword="iPhone 15 Pro">iPhone 15 Pro</button>
+        <button class="quick-tag" type="button" data-keyword="机械键盘">机械键盘</button>
+        <button class="quick-tag" type="button" data-keyword="Switch 游戏机">Switch 游戏机</button>
+        <button class="quick-tag" type="button" data-keyword="露营装备">露营装备</button>
+      </div>
+
+      <div id="alertBox" class="alert" role="alert" hidden>
+        <span class="alert-mark" aria-hidden="true">!</span>
+        <div class="alert-copy">
+          <strong id="alertTitle"></strong>
+          <p id="alertMessage"></p>
+          <div id="alertActions" class="alert-actions"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="resultsSection" class="results-section" aria-labelledby="resultsTitle">
+      <div class="section-head results-head">
+        <div>
+          <p class="label">RESULTS</p>
+          <h2 id="resultsTitle">搜索结果</h2>
+        </div>
+        <p id="resultSummary" class="result-summary" aria-live="polite">还没有抓取结果</p>
+      </div>
+
+      <div id="emptyState" class="empty-state">
+        <div class="empty-art" aria-hidden="true">
+          <svg viewBox="0 0 96 96" width="96" height="96"><rect x="12" y="22" width="72" height="56" rx="16" fill="#fff8cf" stroke="#1d1d1a" stroke-width="2.5"/><path d="M28 44h22M28 54h15" stroke="#1d1d1a" stroke-width="3" stroke-linecap="round"/><circle cx="65" cy="45" r="9" fill="#ffda3d" stroke="#1d1d1a" stroke-width="2.5"/><path d="m72 52 8 8" stroke="#1d1d1a" stroke-width="3" stroke-linecap="round"/></svg>
+        </div>
+        <h3>登录后，从这里开始搜</h3>
+        <p>输入关键词并选择筛选条件，结果会以卡片形式展示在这里。</p>
+      </div>
+
+      <div id="loadingState" class="result-grid" aria-hidden="true" hidden></div>
+      <div id="resultGrid" class="result-grid" hidden></div>
+
+      <nav id="pagination" class="pagination" aria-label="搜索结果分页" hidden>
+        <button id="pagePrev" class="page-btn page-arrow" type="button" aria-label="上一页" disabled>
+          <span aria-hidden="true">‹</span>
+        </button>
+        <div id="pageNumbers" class="page-numbers"></div>
+        <button id="pageNext" class="page-btn page-arrow" type="button" aria-label="下一页">
+          <span aria-hidden="true">›</span>
+        </button>
+        <div class="page-jump">
+          <label for="pageJump">到第</label>
+          <input id="pageJump" type="number" inputmode="numeric" min="1" step="1" aria-label="跳转页码">
+          <span>页</span>
+          <button id="pageJumpBtn" class="page-jump-btn" type="button">确定</button>
+        </div>
+      </nav>
+    </section>
+
+    <section class="integration-grid" aria-label="集成与使用说明">
+      <article class="card info-card">
+        <div class="info-head">
+          <span class="info-icon" aria-hidden="true">M</span>
+          <div>
+            <p class="label">MCP SERVER</p>
+            <h3>把搜索能力接进 AI 客户端</h3>
+          </div>
+        </div>
+        <p>
+          服务提供 <code>search_items</code>、<code>crawl_items</code>、
+          <code>get_item_detail</code> 和 <code>get_login_status</code> 四个工具，
+          通过 stdio 或本机 Streamable HTTP 连接。
+        </p>
+        <pre class="command-block"><code id="mcpCommand">python main.py mcp</code></pre>
+        <div class="info-actions">
+          <button id="copyMcpBtn" class="btn btn-dark btn-small" type="button">复制 MCP 客户端配置</button>
+          <span id="mcpHttpHint" class="fine-print">HTTP 端点：127.0.0.1:8766/mcp</span>
+        </div>
+      </article>
+
+      <article class="card info-card info-card-note">
+        <div class="info-head">
+          <span class="info-icon" aria-hidden="true">i</span>
+          <div>
+            <p class="label">使用边界</p>
+            <h3>温和抓取，尊重平台规则</h3>
+          </div>
+        </div>
+        <ul class="check-list">
+          <li>只用本人账号和本人可见的商品信息。</li>
+          <li>保持默认节流，不并发刷接口，不高频翻页。</li>
+          <li>遇到验证码或人机校验时，程序会先尝试自动处理滑块，失败后由本人在浏览器中完成。</li>
+          <li>不要公开分享 <code>data/session.json</code>。</li>
+        </ul>
+        <p class="fine-print">遇到 RGV587 安全校验时，可在商品详情里点击“在浏览器中验证”，程序会先尝试自动完成滑块，失败后可手动处理。</p>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>仅供个人学习与授权数据整理使用，请遵守闲鱼用户协议与适用法律。</p>
+    <p>本地服务 · <span id="footerVersion">v0.2.0</span></p>
+  </footer>
+
+  <dialog id="detailDialog" class="detail-dialog" aria-labelledby="detailTitle">
+    <div class="detail-shell">
+      <header class="detail-header">
+        <div>
+          <p class="label">ITEM DETAIL</p>
+          <h2 id="detailTitle">商品详情</h2>
+        </div>
+        <button id="detailCloseBtn" class="detail-close" type="button" aria-label="关闭商品详情">×</button>
+      </header>
+      <div id="detailBody" class="detail-body"></div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

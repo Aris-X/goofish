@@ -1,0 +1,14 @@
+.venv/
+.idea/
+.tmp/
+.cache/
+.browsers/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.env
+
+# 会话文件包含登录凭据，绝不能提交
+data/
+*.session.json
