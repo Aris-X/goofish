@@ -131,6 +131,7 @@ def summarize_items(items: Sequence[Item], *, truncated: bool = False) -> Search
 
     notes = [
         f"统计仅覆盖本次返回的 {len(items)} 件商品，不代表闲鱼全站或全部搜索结果。",
+        "搜索卡片的标题、主图和标价可能只对应多款式商品中的某一款；不能据此确定实际款式价格或库存。",
     ]
     if truncated:
         notes.append("本次结果已按返回上限截断，统计只针对截断后的样本。")
@@ -214,6 +215,9 @@ def summarize_item(detail: ItemDetail, *, now: datetime | None = None) -> ItemIn
         notes.append("页面未提供图片。")
     if not detail.attributes:
         notes.append("页面未提供商品属性。")
+    notes.append(
+        "页面标题、主图和标价可能只对应多款式商品中的某一款；不能仅凭标题判断该价格对应的物品或库存。"
+    )
 
     reference_now = now or datetime.now(timezone.utc)
     if detail.created_at is not None and _as_utc(detail.created_at) > _as_utc(reference_now):
@@ -406,6 +410,10 @@ def compare_details(details: Sequence[ItemDetail]) -> ComparisonResult:
     if partial_fields:
         labels = "、".join(partial_fields)
         caveats.append(f"以下字段只在部分商品上有值，不能据此推断相同或不同：{labels}。")
+    caveats.append(
+        "价格对比使用页面标价，未核对可能存在的多款式（SKU）；"
+        "标题、主图和价格可能对应不同款式，需先确认具体款式。"
+    )
 
     return ComparisonResult(
         price=price,

@@ -28,6 +28,7 @@ INSTRUCTIONS = """\
 - search_items：按关键词搜索单页商品。
 - crawl_items：连续抓取多页并去重，可限制返回条数。
 - get_item_detail：获取单个商品的完整公开详情与卖家公开资料。
+- get_item_skus：只读查看多款式商品的款式选项、每个款式的价格和库存。
 - get_item_details：一次获取最多 10 个商品的详情，适合查看搜索候选。
 - compare_items：对比 2-5 个商品的价格、属性与公开字段。
 - get_seller_reviews：获取卖家主页的公开评价（可能同时含买家与卖家角色）；
@@ -37,6 +38,7 @@ INSTRUCTIONS = """\
 搜索、抓取和详情响应中的 insights 都是基于本次已获取数据的本地计算。
 价格统计只代表返回样本，不代表闲鱼整体行情；缺失字段不会被当成负面结论。
 需要分析候选商品时，推荐顺序是：search_items/crawl_items → get_item_details
+→ 如商品可能有多个款式，调用 get_item_skus 核对实际款式、价格和库存
 → 对最终候选调用 compare_items。对比结果是客观差异，不要包装成“值得买”或
 “是假货”等没有数据支撑的结论。
 
@@ -44,8 +46,14 @@ INSTRUCTIONS = """\
 - 遇到 RGV587 请让用户在 GUI 中打开浏览器验证；验证窗口会先尝试自动处理滑块，失败后再手动完成。
 - 详情接口触发人机校验后，服务会进入冷却并返回 risk_cooldown；不要在冷却期内反复调用，
   请提示用户在 GUI 的详情弹层中完成“在浏览器中验证”。
-- 卖家评价接口如果返回 risk_cooldown，请等待冷却结束后再试，冷却期内不要重试；
-  评价查询不能通过详情验证弹层恢复。
+- 标题、主图和标价可能只对应多款式商品中的某一款；下单款式可能包含 CPU、主板、
+  套装等不同物品。判断实际物品、价格或库存时必须调用 get_item_skus，并以各款式的
+  price/stock 为准；不要默认页面标价就是标题所述物品的价格，也不要把“商品未下架”
+  当成所有款式都有货。
+- 搜索与详情结果中的 note 已提示款式不确定性；compare_items 的价格排名只使用页面标价，
+  未核对 SKU。对可能有多款式的候选，先调用 get_item_skus 再比较具体款式并说明不确定性。
+- 款式选择与卖家评价接口如果返回 risk_cooldown，请等待冷却结束后再试，冷却期内不要重试；
+  这两种冷却不能通过详情验证弹层恢复。
 - get_item_details 与 compare_items 按顺序请求、最多 10/5 个商品，遇风控或登录失效会立即停止；
   不要用并行调用绕过限制。
 - 请保持默认节流，不要并发高频抓取。
@@ -268,6 +276,8 @@ def build_mcp_server(service: XianyuService | None = None):
             "属性标签、浏览/想要/收藏数、发布时间、商品状态与卖家公开资料；"
             "未单独映射的公开字段放在 extra 中。不包含联系方式、聊天记录或买家信息。"
             "同时返回 insights：发布天数、相对页面原价的差额、描述/图片/属性数量和数据缺口提示。"
+            "页面标题、主图和标价可能只对应多款式商品中的某一款；需要核对实际款式、价格或库存时，"
+            "请调用 get_item_skus，不要默认标价就是标题所述物品的价格。"
             "图片只以 images 元数据中的 URL 和尺寸返回，不包含图片本体；如需查看图片，"
             "请在用户明确要求后单独调用 get_item_image，且每次只取一张。"
             "遇到 risk_cooldown 时不要在短时间内反复调用，请让用户在 GUI 详情弹层点击"
@@ -298,11 +308,42 @@ def build_mcp_server(service: XianyuService | None = None):
         return {"ok": True, **profile}
 
     @server.tool(
+        name="get_item_skus",
+        description=(
+            "只读获取商品的款式/SKU 选项，以及每个款式组合的价格和库存；不会创建订单或锁定库存。"
+            "当标题/主图看起来是主板等物品，但下单款式可能还有 CPU、套装等选项时，必须用本工具核对。"
+            "返回 has_multi_sku、specifications、variants（options、price、stock、available、sku_id）、"
+            "default_sku_id、available_count、out_of_stock_count、unknown_stock_count 和 notes。"
+            "单款式商品返回 has_multi_sku=false，不是错误。成功结果缓存 60 秒；"
+            "遇到 risk_cooldown 时等待冷却结束，不要反复重试。"
+        ),
+    )
+    async def get_item_skus(item_id: str) -> dict[str, Any]:
+        try:
+            if not service.store.is_authenticated:
+                return _error(
+                    "not_logged_in",
+                    "尚未登录闲鱼。请先在 GUI 中登录，或导入有效的登录 Cookie。",
+                )
+            result = await service.get_item_skus(item_id)
+        except XianyuError as exc:
+            return _error(exc.code, exc.message)
+        except (ValidationError, ValueError) as exc:
+            return _error("invalid_argument", _validation_message(exc))
+        except Exception as exc:  # noqa: BLE001 - MCP 工具应返回可读错误
+            logger.exception("get_item_skus failed")
+            return _error("internal_error", f"获取商品款式失败：{type(exc).__name__}")
+
+        return {"ok": True, **result.model_dump(mode="json")}
+
+    @server.tool(
         name="get_item_details",
         description=(
             "一次获取最多 10 个闲鱼商品的公开详情（逐个请求并复用缓存）。item_ids 可传商品 ID 或链接，"
             "会自动去重；单个商品失败不会中断整批。默认省略原始 extra 字段，include_extra=true 可保留。"
             "返回成功商品的 item 与 insights、失败明细 failures，以及遇风控/登录失效时的 stopped。"
+            "标题和标价可能只对应多款式商品中的某一款；如候选可能有多个款式，"
+            "请对目标商品调用 get_item_skus 核对价格和库存。"
             "调用前先确认用户已登录；不要在同一批次外并发重复调用。"
         ),
     )
@@ -361,7 +402,9 @@ def build_mcp_server(service: XianyuService | None = None):
         description=(
             "对比 2-5 个闲鱼商品，逐个获取公开详情（复用缓存，遇风控立即停止）。返回每个商品的 item 与"
             " insights，以及 comparison：单值价格排名和价差、属性并集与共同/不同/部分缺失项、成色/运费/"
-            "卖家等字段并排值和不可比提示 caveats。至少需要两个成功获取的详情；不给出购买建议或真伪结论。"
+            "卖家等字段并排值和不可比提示 caveats。价格排行使用页面标价，未核对多款式；"
+            "如商品可能有多个款式，先调用 get_item_skus 确认实际款式价格和库存。"
+            "至少需要两个成功获取的详情；不给出购买建议或真伪结论。"
         ),
     )
     async def compare_items(item_ids: list[str]) -> dict[str, Any]:

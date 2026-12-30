@@ -391,6 +391,55 @@ class ItemImagePayload(BaseModel):
     resized: bool = False
 
 
+class SkuOption(BaseModel):
+    """一个款式分组中的可选项。"""
+
+    id: str | None = None
+    value: str
+
+
+class SkuSpecification(BaseModel):
+    """页面的款式/SKU 分组，例如“款式”“颜色”“内存”。"""
+
+    id: str | None = None
+    name: str
+    options: list[SkuOption] = Field(default_factory=list)
+
+
+class SkuVariant(BaseModel):
+    """一个具体款式组合及其价格、库存。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    sku_id: str | None = None
+    options: dict[str, str] = Field(default_factory=dict)
+    price: float | None = None
+    price_text: str | None = None
+    stock: int | None = None
+    available: bool | None = None
+    image_url: str | None = None
+    promotion_label: str | None = None
+    step_payment_price: float | None = None
+
+
+class ItemSkusResult(BaseModel):
+    """商品的款式、每个款式的价格与库存，以及价格口径提示。"""
+
+    item_id: str
+    has_multi_sku: bool = False
+    variant_count: int = 0
+    specifications: list[SkuSpecification] = Field(default_factory=list)
+    variants: list[SkuVariant] = Field(default_factory=list)
+    default_sku_id: str | None = None
+    available_count: int | None = None
+    out_of_stock_count: int | None = None
+    unknown_stock_count: int | None = None
+    quantity_adjust: bool | None = None
+    notes: list[str] = Field(default_factory=list)
+    fetched_at: datetime
+    elapsed_ms: int = 0
+
+
 class SessionStatus(BaseModel):
     """展示给 GUI / MCP 的会话状态；不包含完整凭据。"""
 

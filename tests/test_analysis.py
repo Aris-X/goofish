@@ -73,6 +73,7 @@ def test_summarize_items_handles_missing_zero_and_quantiles() -> None:
     assert [(group.name, group.count) for group in insights.locations] == [("杭州", 2), ("上海", 1)]
     assert [(group.name, group.count) for group in insights.tags] == [("包邮", 1), ("验货宝", 1)]
     assert any("截断" in note for note in insights.notes)
+    assert any("款式" in note for note in insights.notes)
 
 
 def test_summarize_items_finds_outliers_only_with_enough_sample() -> None:
@@ -121,6 +122,7 @@ def test_summarize_item_computes_price_age_and_missing_fields() -> None:
     assert "seller_metrics" in insights.missing_fields
     assert "price" not in insights.missing_fields
     assert any("参考价" in note for note in insights.notes)
+    assert any("多款式" in note for note in insights.notes)
 
 
 def test_summarize_item_marks_price_range_and_future_created_at() -> None:
@@ -174,6 +176,7 @@ def test_compare_details_reports_price_attributes_and_caveats() -> None:
     assert fields["image_count"].all_equal is False
     assert fields["seller_registered_days"].present_count == 1
     assert any("只在部分商品" in caveat for caveat in comparison.caveats)
+    assert any("款式" in caveat for caveat in comparison.caveats)
 
 
 def test_compare_details_excludes_ranges_and_warns_about_different_categories() -> None:

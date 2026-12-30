@@ -21,6 +21,7 @@ from .models import (
     Item,
     ItemDetail,
     ItemImagePayload,
+    ItemSkusResult,
     SearchQuery,
     SearchResult,
     SellerReviewsResult,
@@ -34,6 +35,9 @@ DETAIL_RISK_COOLDOWN_SECONDS = 600.0
 REVIEW_CACHE_TTL_SECONDS = 120.0
 REVIEW_CACHE_MAX_ITEMS = 100
 REVIEW_RISK_COOLDOWN_SECONDS = 600.0
+SKU_CACHE_TTL_SECONDS = 60.0
+SKU_CACHE_MAX_ITEMS = 100
+SKU_RISK_COOLDOWN_SECONDS = 600.0
 _ITEM_ID_PATTERN = re.compile(r"^\d{5,24}$")
 _SELLER_ID_PATTERN = re.compile(r"^\d{5,24}$")
 _ITEM_ID_HOSTS = ("goofish.com", "taobao.com", "tb.cn")
@@ -111,6 +115,10 @@ class XianyuService:
         self.review_risk_cooldown = REVIEW_RISK_COOLDOWN_SECONDS
         self._review_cache: dict[tuple[str, str, int, int], tuple[float, SellerReviewsResult]] = {}
         self._review_risk_until = 0.0
+        self.sku_cache_ttl = SKU_CACHE_TTL_SECONDS
+        self.sku_risk_cooldown = SKU_RISK_COOLDOWN_SECONDS
+        self._sku_cache: dict[str, tuple[float, ItemSkusResult]] = {}
+        self._sku_risk_until = 0.0
 
     async def search(self, query: SearchQuery) -> SearchResult:
         started = time.perf_counter()
@@ -244,6 +252,34 @@ class XianyuService:
             self._review_cache.pop(next(iter(self._review_cache)))
         return result
 
+    async def get_item_skus(self, item_id: str) -> ItemSkusResult:
+        """只读获取款式/SKU 价格与库存；成功结果短时缓存。"""
+
+        normalized = normalize_item_id(item_id)
+        if not self.store.is_authenticated:
+            raise NotLoggedInError("尚未登录闲鱼，请先在 GUI 中登录或导入有效 Cookie。")
+
+        now = time.monotonic()
+        cached = self._sku_cache.get(normalized)
+        if cached is not None and now - cached[0] < self.sku_cache_ttl:
+            return cached[1]
+        if now < self._sku_risk_until:
+            raise RiskCooldownError(self._sku_cooldown_message(self._sku_risk_until - now))
+
+        try:
+            result = await self.client.get_item_skus(normalized)
+        except RiskControlError as exc:
+            self._sku_risk_until = time.monotonic() + max(0.0, self.sku_risk_cooldown)
+            raise RiskCooldownError(
+                self._sku_cooldown_message(self._sku_risk_until - time.monotonic())
+            ) from exc
+
+        self._sku_risk_until = 0.0
+        self._sku_cache[normalized] = (time.monotonic(), result)
+        while len(self._sku_cache) > SKU_CACHE_MAX_ITEMS:
+            self._sku_cache.pop(next(iter(self._sku_cache)))
+        return result
+
     async def get_item_image(self, item_id: str, index: int = 0) -> ItemImagePayload:
         """按需下载商品指定索引的一张图片；索引从 0 开始。"""
 
@@ -291,6 +327,13 @@ class XianyuService:
         return (
             "卖家评价接口刚刚触发了闲鱼的人机校验（RGV587）。为避免继续触发风控，"
             f"评价请求已暂停，请在约 {wait} 后重试；冷却期内不要反复调用。"
+        )
+
+    def _sku_cooldown_message(self, seconds: float) -> str:
+        wait = _format_wait(seconds)
+        return (
+            "款式选择接口刚刚触发了闲鱼的人机校验（RGV587）。为避免继续触发风控，"
+            f"款式查询已暂停，请在约 {wait} 后重试；冷却期内不要反复调用。"
         )
 
     async def aclose(self) -> None:

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -24,7 +25,7 @@ from .exceptions import (
     SessionExpiredError,
     XianyuApiError,
 )
-from .models import ItemDetail, SearchQuery, SearchResult, SellerReviewsResult
+from .models import ItemDetail, ItemSkusResult, SearchQuery, SearchResult, SellerReviewsResult
 from .parser import (
     APP_KEY,
     DETAIL_API,
@@ -34,12 +35,17 @@ from .parser import (
     RATE_LIST_VERSION,
     SEARCH_API,
     SEARCH_VERSION,
+    SKU_NOT_MULTI_MARKER,
+    SKU_SELECTOR_API,
+    SKU_SELECTOR_VERSION,
     build_detail_data,
     build_rate_list_data,
     build_search_data,
+    build_sku_selector_data,
     parse_item_detail,
     parse_rate_list_response,
     parse_search_response,
+    parse_sku_selector_response,
 )
 from .session_store import SessionStore
 
@@ -152,6 +158,42 @@ class XianyuClient:
             return parse_item_detail(payload, item_id=item_id)
         except ValueError as exc:
             raise XianyuApiError(f"闲鱼商品详情返回格式异常：{exc}") from exc
+
+    async def get_item_skus(self, item_id: str) -> ItemSkusResult:
+        """只读获取多款式商品的款式、每个款式价格与库存。
+
+        单款式商品由接口明确返回 ``FAIL_BIZ_ITEM_NOT_MULTI_SKU_ERROR``，
+        这里转成 ``has_multi_sku=False`` 的正常结果，而不是错误。
+        """
+
+        data = build_sku_selector_data(item_id)
+        try:
+            payload, elapsed_ms = await self._request_mtop(
+                api=SKU_SELECTOR_API,
+                version=SKU_SELECTOR_VERSION,
+                data=data,
+                spm_cnt="a21ybx.item.0.0",
+                label="款式选择",
+            )
+        except XianyuApiError as exc:
+            if SKU_NOT_MULTI_MARKER in exc.message:
+                return ItemSkusResult(
+                    item_id=str(item_id),
+                    has_multi_sku=False,
+                    notes=[
+                        "该商品未检测到多款式，页面标价对应唯一款式；实际优惠与成交价仍应以平台结算页为准。"
+                    ],
+                    fetched_at=datetime.now(timezone.utc),
+                )
+            raise
+        try:
+            return parse_sku_selector_response(
+                payload,
+                item_id=str(item_id),
+                elapsed_ms=elapsed_ms,
+            )
+        except ValueError as exc:
+            raise XianyuApiError(f"闲鱼款式选择返回格式异常：{exc}") from exc
 
     async def get_seller_reviews(
         self,
@@ -345,6 +387,8 @@ def _risk_message(label: str) -> str:
             "“在浏览器中验证”，程序会先尝试自动处理滑块，失败时由你手动完成；"
             "如果仍失败，可以重新登录或稍后再试。"
         )
+    if label == "款式选择":
+        return "闲鱼款式选择接口返回安全校验（RGV587）。请先暂停款式查询，稍后再试或重新登录；不要高频重试。"
     if label == "卖家评价":
         return (
             "闲鱼卖家评价接口返回安全校验（RGV587）。为避免继续触发风控，请先暂停评价查询，"

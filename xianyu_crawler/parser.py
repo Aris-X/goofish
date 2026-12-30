@@ -18,6 +18,7 @@ from .models import (
     Item,
     ItemAttribute,
     ItemDetail,
+    ItemSkusResult,
     ReviewAppend,
     ReviewDimension,
     ReviewFollowUp,
@@ -26,6 +27,9 @@ from .models import (
     SellerInfo,
     SellerReview,
     SellerReviewsResult,
+    SkuOption,
+    SkuSpecification,
+    SkuVariant,
 )
 
 SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
@@ -34,6 +38,9 @@ DETAIL_API = "mtop.taobao.idle.pc.detail"
 DETAIL_VERSION = "1.0"
 RATE_LIST_API = "mtop.idle.web.trade.rate.list"
 RATE_LIST_VERSION = "1.0"
+SKU_SELECTOR_API = "mtop.taobao.idle.trade.common.sku.selector"
+SKU_SELECTOR_VERSION = "1.0"
+SKU_NOT_MULTI_MARKER = "FAIL_BIZ_ITEM_NOT_MULTI_SKU_ERROR"
 APP_KEY = "34839810"
 H5_JSV = "2.7.2"
 ITEM_URL = "https://www.goofish.com/item?id={item_id}"
@@ -110,6 +117,15 @@ def _compact_number(value: float | int) -> str:
 
 def build_detail_data(item_id: str) -> dict[str, Any]:
     """构造商品详情请求的 ``data`` 对象。"""
+
+    item_id = str(item_id).strip()
+    if not item_id.isdigit():
+        raise ValueError("商品 ID 必须为数字")
+    return {"itemId": item_id}
+
+
+def build_sku_selector_data(item_id: str) -> dict[str, Any]:
+    """构造只读款式/SKU 选择器请求的 ``data`` 对象。"""
 
     item_id = str(item_id).strip()
     if not item_id.isdigit():
@@ -746,6 +762,211 @@ def parse_seller_review(entry: Any) -> SellerReview | None:
     )
 
 
+def parse_sku_selector_response(
+    payload: dict[str, Any],
+    *,
+    item_id: str,
+    elapsed_ms: int = 0,
+    fetched_at: datetime | None = None,
+) -> ItemSkusResult:
+    """把只读款式选择器响应解析为款式、价格与库存。
+
+    接口只在商品配置了多款式时成功；单款式由客户端根据明确的业务错误
+    ``FAIL_BIZ_ITEM_NOT_MULTI_SKU_ERROR`` 处理。这里缺少可解析的款式数据时
+    会报错，避免把解析失败误当成“单款式”。
+    """
+
+    if not isinstance(payload, dict):
+        raise ValueError("款式响应格式异常")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("款式响应缺少 data")
+
+    raw_components = data.get("components")
+    components = raw_components if isinstance(raw_components, list) else []
+    raw_specs = _component_data(components, "specificationInfo", data, "specificationInfo")
+    specifications = _parse_sku_specifications(raw_specs)
+    sku_info = data.get("skuInfo")
+    variants = _parse_sku_variants(sku_info, specifications)
+    if not specifications and not variants:
+        raise ValueError("款式响应缺少款式信息")
+
+    raw_quantity = _component_data(
+        components,
+        "quantityInfo",
+        data,
+        "quantityInfo",
+        "skuQuantityInfo",
+    )
+    quantity = raw_quantity if isinstance(raw_quantity, dict) else {}
+    quantity_adjust = _optional_bool(quantity.get("quantityAdjust"))
+
+    available_count = sum(1 for variant in variants if variant.available is True) if variants else None
+    out_of_stock_count = sum(1 for variant in variants if variant.available is False) if variants else None
+    unknown_stock_count = sum(1 for variant in variants if variant.available is None) if variants else None
+    default_sku_id = next(
+        (variant.sku_id for variant in variants if variant.available is True),
+        None,
+    )
+
+    notes = _sku_notes(
+        variants,
+        available_count=available_count,
+        out_of_stock_count=out_of_stock_count,
+        unknown_stock_count=unknown_stock_count,
+        quantity_adjust=quantity_adjust,
+    )
+    return ItemSkusResult(
+        item_id=str(item_id),
+        has_multi_sku=True,
+        variant_count=len(variants),
+        specifications=specifications,
+        variants=variants,
+        default_sku_id=default_sku_id,
+        available_count=available_count,
+        out_of_stock_count=out_of_stock_count,
+        unknown_stock_count=unknown_stock_count,
+        quantity_adjust=quantity_adjust,
+        notes=notes,
+        fetched_at=fetched_at or datetime.now(timezone.utc),
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def _component_data(
+    components: list[Any],
+    render: str,
+    data: dict[str, Any],
+    *fallback_keys: str,
+) -> Any:
+    for component in components:
+        if not isinstance(component, dict) or component.get("render") != render:
+            continue
+        value = component.get("data")
+        if isinstance(value, (dict, list)):
+            return value
+    for key in fallback_keys:
+        if key in data:
+            return data[key]
+    return None
+
+
+def _parse_sku_specifications(raw: Any) -> list[SkuSpecification]:
+    entries = raw if isinstance(raw, list) else []
+    specifications: list[SkuSpecification] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        name = _clean_text(entry.get("specificationName") or entry.get("name") or "")
+        if not name:
+            name = f"规格{index + 1}"
+        spec_id = _to_str(entry.get("specificationId") or entry.get("id")) or None
+        raw_options = entry.get("specificationList")
+        option_entries = raw_options if isinstance(raw_options, list) else []
+        options: list[SkuOption] = []
+        for option in option_entries:
+            if not isinstance(option, dict):
+                continue
+            value = _clean_text(option.get("value") or option.get("name") or option.get("text") or "")
+            if not value:
+                continue
+            option_id = _to_str(option.get("id") or option.get("optionId") or option.get("valueId")) or None
+            options.append(SkuOption(id=option_id, value=value))
+        if options:
+            specifications.append(SkuSpecification(id=spec_id, name=name, options=options))
+    return specifications
+
+
+def _parse_sku_variants(raw: Any, specifications: list[SkuSpecification]) -> list[SkuVariant]:
+    entries: list[tuple[str, Any]] = []
+    if isinstance(raw, dict):
+        entries = [(str(key), value) for key, value in raw.items()]
+    elif isinstance(raw, list):
+        for index, value in enumerate(raw):
+            if isinstance(value, dict):
+                key = _to_str(value.get("key") or value.get("id")) or str(index)
+                entries.append((key, value))
+
+    value_maps: list[dict[str, str]] = []
+    rank_maps: list[dict[str, int]] = []
+    for specification in specifications:
+        value_maps.append({option.id: option.value for option in specification.options if option.id})
+        rank_maps.append(
+            {option.id: index for index, option in enumerate(specification.options) if option.id}
+        )
+
+    ranked: list[tuple[tuple[int, ...], int, SkuVariant]] = []
+    for position, (key, value) in enumerate(entries):
+        if not isinstance(value, dict):
+            continue
+        parts = key.split("#") if key else []
+        options: dict[str, str] = {}
+        ranks: list[int] = []
+        for index, part in enumerate(parts):
+            if index >= len(specifications):
+                break
+            name = specifications[index].name
+            options[name] = value_maps[index].get(part, part)
+            ranks.append(rank_maps[index].get(part, len(rank_maps[index])))
+
+        price = _parse_price(value.get("skuPrice"))
+        if price is None:
+            price = _parse_price(value.get("price"))
+        stock = _to_int(value.get("quantity"))
+        if stock is None:
+            stock = _to_int(value.get("stock"))
+        image_url = _normalize_url(
+            _to_str(value.get("skuPicUrl") or value.get("picUrl") or value.get("imageUrl"))
+        )
+        variant = SkuVariant(
+            sku_id=_to_str(value.get("skuId") or value.get("id")) or None,
+            options=options,
+            price=price,
+            price_text=f"¥{_compact_number(price)}" if price is not None else None,
+            stock=stock,
+            available=stock > 0 if stock is not None else None,
+            image_url=image_url or None,
+            promotion_label=_clean_text(value.get("promotionPriceName") or "") or None,
+            step_payment_price=_parse_price(value.get("stepPaymentPrice")),
+        )
+        ranked.append((tuple(ranks), position, variant))
+
+    ranked.sort(key=lambda entry: (entry[0], entry[1]))
+    return [variant for _, _, variant in ranked]
+
+
+def _sku_notes(
+    variants: list[SkuVariant],
+    *,
+    available_count: int | None,
+    out_of_stock_count: int | None,
+    unknown_stock_count: int | None,
+    quantity_adjust: bool | None,
+) -> list[str]:
+    notes = [
+        "该商品有多个款式；页面标题、主图和标价可能只对应其中某一款，"
+        "不能仅凭标题判断该价格对应哪一种具体物品。"
+    ]
+    if not variants:
+        notes.append("接口返回了款式分组，但未返回具体款式的价格/库存，请以购买页为准。")
+    else:
+        prices = sorted({variant.price for variant in variants if variant.price is not None})
+        if len(prices) > 1:
+            notes.append(
+                f"不同款式价格不同（¥{_compact_number(prices[0])} 至 "
+                f"¥{_compact_number(prices[-1])}），请按具体款式核对价格。"
+            )
+        if out_of_stock_count:
+            notes.append(f"有 {out_of_stock_count} 个款式库存为 0，可能无法购买。")
+        if available_count is not None and available_count == 0 and not out_of_stock_count:
+            notes.append("当前没有已确认有库存的款式，请以购买页为准。")
+        if unknown_stock_count:
+            notes.append(f"有 {unknown_stock_count} 个款式未返回可识别的库存数字，请以购买页为准。")
+    if quantity_adjust is False:
+        notes.append("平台提示该商品每次最多购买 1 件。")
+    return notes
+
+
 def _review_rating(rate_code: int | None) -> str:
     if rate_code is None:
         return "unknown"
@@ -1221,6 +1442,12 @@ def _to_bool(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"true", "1", "yes"}
     return False
+
+
+def _optional_bool(value: Any) -> bool | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return _to_bool(value)
 
 
 def _to_float(value: Any) -> float | None:

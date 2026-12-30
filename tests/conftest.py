@@ -392,3 +392,64 @@ def rate_payload() -> dict[str, object]:
             ],
         },
     }
+
+
+@pytest.fixture
+def sku_payload() -> dict[str, object]:
+    return {
+        "api": "mtop.taobao.idle.trade.common.sku.selector",
+        "v": "1.0",
+        "ret": ["SUCCESS::调用成功"],
+        "data": {
+            "components": [
+                {
+                    "render": "skuItemInfo",
+                    "data": {
+                        "mainPicUrl": "//img.alicdn.com/main.jpg",
+                        "priceRangeTitle": [{"content": "¥80"}],
+                    },
+                },
+                {
+                    "render": "specificationInfo",
+                    "data": [
+                        {
+                            "specificationId": "spec-style",
+                            "specificationName": "款式",
+                            "specificationList": [
+                                {"id": "opt-cpu", "value": "酷睿I5-4570"},
+                                {"id": "opt-board", "value": "技嘉B85M-D3H"},
+                                {"id": "opt-combo", "value": "CPU+主板"},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "render": "quantityInfo",
+                    "data": {"quantityAdjust": "false"},
+                },
+            ],
+            "skuInfo": {
+                "opt-board": {
+                    "skuId": "sku-board",
+                    "quantity": "0",
+                    "skuPrice": "120.00",
+                    "skuPicUrl": "//img.alicdn.com/board.jpg",
+                    "promotionPriceName": "",
+                },
+                "opt-cpu": {
+                    "skuId": "sku-cpu",
+                    "quantity": "2",
+                    "skuPrice": "80.00",
+                    "skuPicUrl": "//img.alicdn.com/cpu.jpg",
+                    "promotionPriceName": "限时价",
+                    "stepPaymentPrice": "10.00",
+                },
+                "opt-combo": {
+                    "skuId": "sku-combo",
+                    "quantity": "1",
+                    "skuPrice": "199.00",
+                    "stepPaymentPrice": "20.00",
+                },
+            },
+        },
+    }

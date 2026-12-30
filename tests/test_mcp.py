@@ -12,12 +12,16 @@ from xianyu_crawler.models import (
     Item,
     ItemAttribute,
     ItemDetail,
+    ItemSkusResult,
     ReviewTab,
     SearchQuery,
     SearchResult,
     SellerInfo,
     SellerReview,
     SellerReviewsResult,
+    SkuOption,
+    SkuSpecification,
+    SkuVariant,
 )
 from xianyu_crawler.service import XianyuService
 
@@ -38,6 +42,7 @@ async def test_mcp_exposes_expected_tools(empty_store) -> None:
             "search_items",
             "crawl_items",
             "get_item_detail",
+            "get_item_skus",
             "get_item_details",
             "compare_items",
             "get_seller_reviews",
@@ -89,6 +94,10 @@ async def test_mcp_reports_not_logged_in(empty_store) -> None:
         image = _tool_payload(await server.call_tool("get_item_image", {"item_id": "1234567890123"}))
         assert image["ok"] is False
         assert image["error"]["code"] == "not_logged_in"
+
+        skus = _tool_payload(await server.call_tool("get_item_skus", {"item_id": "1234567890123"}))
+        assert skus["ok"] is False
+        assert skus["error"]["code"] == "not_logged_in"
     finally:
         await service.aclose()
 
@@ -100,6 +109,9 @@ class FakeClient:
         self.details = details or {}
         self.review_calls: list[dict[str, object]] = []
         self.review_error: Exception | None = None
+        self.sku_calls: list[str] = []
+        self.sku_error: Exception | None = None
+        self.has_multi_sku = True
 
     async def search_page(self, query: SearchQuery) -> SearchResult:
         self.calls += 1
@@ -184,6 +196,67 @@ class FakeClient:
                 ReviewTab(name="全部", type=0),
                 ReviewTab(name="差评", type=2, count=1),
             ],
+            fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+    async def get_item_skus(self, item_id: str) -> ItemSkusResult:
+        self.sku_calls.append(item_id)
+        if self.sku_error is not None:
+            raise self.sku_error
+        if not self.has_multi_sku:
+            return ItemSkusResult(
+                item_id=item_id,
+                has_multi_sku=False,
+                notes=["该商品未检测到多款式。"],
+                fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        return ItemSkusResult(
+            item_id=item_id,
+            has_multi_sku=True,
+            variant_count=3,
+            specifications=[
+                SkuSpecification(
+                    id="spec-style",
+                    name="款式",
+                    options=[
+                        SkuOption(id="opt-cpu", value="酷睿I5-4570"),
+                        SkuOption(id="opt-board", value="技嘉B85M-D3H"),
+                        SkuOption(id="opt-combo", value="CPU+主板"),
+                    ],
+                )
+            ],
+            variants=[
+                SkuVariant(
+                    sku_id="sku-cpu",
+                    options={"款式": "酷睿I5-4570"},
+                    price=80.0,
+                    price_text="¥80",
+                    stock=2,
+                    available=True,
+                ),
+                SkuVariant(
+                    sku_id="sku-board",
+                    options={"款式": "技嘉B85M-D3H"},
+                    price=120.0,
+                    price_text="¥120",
+                    stock=0,
+                    available=False,
+                ),
+                SkuVariant(
+                    sku_id="sku-combo",
+                    options={"款式": "CPU+主板"},
+                    price=199.0,
+                    price_text="¥199",
+                    stock=1,
+                    available=True,
+                ),
+            ],
+            default_sku_id="sku-cpu",
+            available_count=2,
+            out_of_stock_count=1,
+            unknown_stock_count=0,
+            quantity_adjust=False,
+            notes=["页面标题、主图和标价可能只对应其中某一款。"],
             fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
 
@@ -281,6 +354,56 @@ async def test_mcp_item_detail_maps_errors(store) -> None:
     assert missing["error"]["code"] == "item_not_found"
     assert risk["ok"] is False
     assert risk["error"]["code"] == "risk_cooldown"
+
+
+async def test_mcp_item_skus_returns_variants_and_stock(store) -> None:
+    fake = FakeClient()
+    service = XianyuService(store, fake)  # type: ignore[arg-type]
+    server = build_mcp_server(service)
+    try:
+        result = _tool_payload(await server.call_tool("get_item_skus", {"item_id": "1122334455667"}))
+        invalid = _tool_payload(await server.call_tool("get_item_skus", {"item_id": "not-an-id"}))
+    finally:
+        await service.aclose()
+
+    assert result["ok"] is True
+    assert result["has_multi_sku"] is True
+    assert result["variant_count"] == 3
+    assert result["default_sku_id"] == "sku-cpu"
+    assert result["available_count"] == 2
+    assert result["out_of_stock_count"] == 1
+    assert result["specifications"][0]["name"] == "款式"
+    assert [variant["sku_id"] for variant in result["variants"]] == [
+        "sku-cpu",
+        "sku-board",
+        "sku-combo",
+    ]
+    assert result["variants"][0]["options"] == {"款式": "酷睿I5-4570"}
+    assert result["variants"][0]["price"] == 80.0
+    assert result["variants"][1]["available"] is False
+    assert result["variants"][1]["stock"] == 0
+    assert any("标题" in note for note in result["notes"])
+    assert fake.sku_calls == ["1122334455667"]
+
+    assert invalid["ok"] is False
+    assert invalid["error"]["code"] == "invalid_argument"
+
+
+async def test_mcp_item_skus_non_multi_is_normal_result(store) -> None:
+    fake = FakeClient()
+    fake.has_multi_sku = False
+    service = XianyuService(store, fake)  # type: ignore[arg-type]
+    server = build_mcp_server(service)
+    try:
+        result = _tool_payload(await server.call_tool("get_item_skus", {"item_id": "1122334455667"}))
+    finally:
+        await service.aclose()
+
+    assert result["ok"] is True
+    assert result["has_multi_sku"] is False
+    assert result["variants"] == []
+    assert result["available_count"] is None
+    assert any("多款式" in note for note in result["notes"])
 
 
 async def test_mcp_batch_details_dedupes_hides_raw_extra_and_uses_cache(store) -> None:
