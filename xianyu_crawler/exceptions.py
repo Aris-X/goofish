@@ -58,6 +58,11 @@ class NetworkError(XianyuError):
     status_code = 502
 
 
+class ImageFetchError(XianyuError):
+    code = "image_error"
+    status_code = 502
+
+
 class XianyuApiError(XianyuError):
     code = "api_error"
     status_code = 502

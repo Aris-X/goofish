@@ -4,24 +4,41 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 from .client import XianyuClient
 from .exceptions import (
+    ImageFetchError,
     InvalidItemIdError,
     NotLoggedInError,
     RiskControlError,
     RiskCooldownError,
 )
-from .models import Item, ItemDetail, SearchQuery, SearchResult
+from .images import DownloadedImage, fetch_product_image
+from .models import (
+    Item,
+    ItemDetail,
+    ItemImagePayload,
+    SearchQuery,
+    SearchResult,
+    SellerReviewsResult,
+)
+from .parser import build_rate_list_data
 from .session_store import SessionStore
 
 DETAIL_CACHE_TTL_SECONDS = 60.0
 DETAIL_CACHE_MAX_ITEMS = 100
 DETAIL_RISK_COOLDOWN_SECONDS = 600.0
+REVIEW_CACHE_TTL_SECONDS = 120.0
+REVIEW_CACHE_MAX_ITEMS = 100
+REVIEW_RISK_COOLDOWN_SECONDS = 600.0
 _ITEM_ID_PATTERN = re.compile(r"^\d{5,24}$")
+_SELLER_ID_PATTERN = re.compile(r"^\d{5,24}$")
 _ITEM_ID_HOSTS = ("goofish.com", "taobao.com", "tb.cn")
+
+ImageLoader = Callable[[str], Awaitable[DownloadedImage]]
 
 
 def normalize_item_id(value: str) -> str:
@@ -64,6 +81,15 @@ def _format_wait(seconds: float) -> str:
     return f"{(total + 59) // 60} 分钟"
 
 
+def normalize_seller_id(value: str) -> str:
+    """卖家数字 ID（来自详情接口的 seller.id）。"""
+
+    text = str(value or "").strip()
+    if _SELLER_ID_PATTERN.fullmatch(text):
+        return text
+    raise InvalidItemIdError("卖家 ID 必须为 5 到 24 位数字。")
+
+
 class XianyuService:
     """搜索与多页抓取。一个实例内部串行请求，避免并发触发风控。"""
 
@@ -71,13 +97,20 @@ class XianyuService:
         self,
         store: SessionStore | None = None,
         client: XianyuClient | None = None,
+        *,
+        image_loader: ImageLoader | None = None,
     ) -> None:
         self.store = store or SessionStore()
         self.client = client or XianyuClient(self.store)
+        self._image_loader = image_loader
         self.detail_cache_ttl = DETAIL_CACHE_TTL_SECONDS
         self.detail_risk_cooldown = DETAIL_RISK_COOLDOWN_SECONDS
         self._detail_cache: dict[str, tuple[float, ItemDetail]] = {}
         self._detail_risk_until = 0.0
+        self.review_cache_ttl = REVIEW_CACHE_TTL_SECONDS
+        self.review_risk_cooldown = REVIEW_RISK_COOLDOWN_SECONDS
+        self._review_cache: dict[tuple[str, str, int, int], tuple[float, SellerReviewsResult]] = {}
+        self._review_risk_until = 0.0
 
     async def search(self, query: SearchQuery) -> SearchResult:
         started = time.perf_counter()
@@ -163,6 +196,87 @@ class XianyuService:
         while len(self._detail_cache) > DETAIL_CACHE_MAX_ITEMS:
             self._detail_cache.pop(next(iter(self._detail_cache)))
 
+    async def get_seller_reviews(
+        self,
+        seller_id: str,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        review_filter: str = "all",
+    ) -> SellerReviewsResult:
+        """获取卖家公开评价；成功结果短时缓存，差评筛选通过 rateType=2 请求。"""
+
+        normalized = normalize_seller_id(seller_id)
+        # 提前校验参数，避免非法筛选条件进入缓存或触发网络请求。
+        build_rate_list_data(
+            normalized,
+            page=page,
+            page_size=page_size,
+            review_filter=review_filter,
+        )
+        if not self.store.is_authenticated:
+            raise NotLoggedInError("尚未登录闲鱼，请先在 GUI 中登录或导入有效 Cookie。")
+
+        key = (normalized, review_filter, page, page_size)
+        now = time.monotonic()
+        cached = self._review_cache.get(key)
+        if cached is not None and now - cached[0] < self.review_cache_ttl:
+            return cached[1]
+        if now < self._review_risk_until:
+            raise RiskCooldownError(self._review_cooldown_message(self._review_risk_until - now))
+
+        try:
+            result = await self.client.get_seller_reviews(
+                normalized,
+                page=page,
+                page_size=page_size,
+                review_filter=review_filter,
+            )
+        except RiskControlError as exc:
+            self._review_risk_until = time.monotonic() + max(0.0, self.review_risk_cooldown)
+            raise RiskCooldownError(
+                self._review_cooldown_message(self._review_risk_until - time.monotonic())
+            ) from exc
+
+        self._review_risk_until = 0.0
+        self._review_cache[key] = (time.monotonic(), result)
+        while len(self._review_cache) > REVIEW_CACHE_MAX_ITEMS:
+            self._review_cache.pop(next(iter(self._review_cache)))
+        return result
+
+    async def get_item_image(self, item_id: str, index: int = 0) -> ItemImagePayload:
+        """按需下载商品指定索引的一张图片；索引从 0 开始。"""
+
+        detail = await self.get_detail(item_id)
+        if not detail.images:
+            raise ImageFetchError("该商品详情没有可查看的图片。")
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise ValueError("index 必须为整数。")
+        if index < 0 or index >= len(detail.images):
+            raise ValueError(
+                f"图片索引超出范围：该商品共有 {len(detail.images)} 张图片，"
+                f"index 应为 0 到 {len(detail.images) - 1}。"
+            )
+        image = detail.images[index]
+        downloaded = await self._load_image(image.url)
+        return ItemImagePayload(
+            item_id=detail.id,
+            title=detail.title,
+            index=index,
+            image_count=len(detail.images),
+            image_url=image.url,
+            fetch_url=downloaded.fetch_url,
+            mime_type=downloaded.mime_type,
+            data=downloaded.data,
+            resized=downloaded.resized,
+        )
+
+    async def _load_image(self, url: str) -> DownloadedImage:
+        if self._image_loader is not None:
+            return await self._image_loader(url)
+        user_agent = getattr(self.client, "user_agent", None) or self.store.user_agent
+        return await fetch_product_image(url, user_agent=user_agent)
+
     def _cooldown_message(self, seconds: float) -> str:
         wait = _format_wait(seconds)
         return (
@@ -170,6 +284,13 @@ class XianyuService:
             f"详情请求已暂停，请在约 {wait} 后重试；也可以在 GUI 的详情弹层中点击"
             "“在浏览器中验证”，程序会先尝试自动处理滑块，失败时由你手动完成，"
             "成功后自动重试。"
+        )
+
+    def _review_cooldown_message(self, seconds: float) -> str:
+        wait = _format_wait(seconds)
+        return (
+            "卖家评价接口刚刚触发了闲鱼的人机校验（RGV587）。为避免继续触发风控，"
+            f"评价请求已暂停，请在约 {wait} 后重试；冷却期内不要反复调用。"
         )
 
     async def aclose(self) -> None:

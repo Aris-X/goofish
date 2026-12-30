@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Xianyu crawler MCP server",
-    "description": "Connects the local Xianyu crawler project's MCP server over stdio, adding get_login_status, search_items, crawl_items, and get_item_detail tools. Sign in to Xianyu through the project's GUI (python main.py gui) first; the cookies stay in the local session file."
+    "description": "Connects the local Xianyu crawler project's MCP server over stdio, adding get_login_status, search_items, crawl_items, get_item_detail, get_item_details, compare_items, get_seller_reviews, and get_item_image tools. It supports on-demand product images and filtering non-positive seller reviews. Sign in to Xianyu through the project's GUI (python main.py gui) first; the cookies stay in the local session file."
   }
 }

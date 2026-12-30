@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+import base64
 import json
 from datetime import UTC, datetime
 
 from xianyu_crawler.exceptions import ItemNotFoundError, RiskControlError
+from xianyu_crawler.images import DownloadedImage
 from xianyu_crawler.mcp_server import build_mcp_server
 from xianyu_crawler.models import (
+    DetailImage,
     Item,
     ItemAttribute,
     ItemDetail,
+    ReviewTab,
     SearchQuery,
     SearchResult,
     SellerInfo,
+    SellerReview,
+    SellerReviewsResult,
 )
 from xianyu_crawler.service import XianyuService
 
@@ -34,6 +40,8 @@ async def test_mcp_exposes_expected_tools(empty_store) -> None:
             "get_item_detail",
             "get_item_details",
             "compare_items",
+            "get_seller_reviews",
+            "get_item_image",
         }
     finally:
         await service.aclose()
@@ -61,9 +69,7 @@ async def test_mcp_reports_not_logged_in(empty_store) -> None:
         assert detail["ok"] is False
         assert detail["error"]["code"] == "not_logged_in"
 
-        batch = _tool_payload(
-            await server.call_tool("get_item_details", {"item_ids": ["1234567890123"]})
-        )
+        batch = _tool_payload(await server.call_tool("get_item_details", {"item_ids": ["1234567890123"]}))
         assert batch["ok"] is False
         assert batch["error"]["code"] == "not_logged_in"
 
@@ -75,6 +81,14 @@ async def test_mcp_reports_not_logged_in(empty_store) -> None:
         )
         assert compare["ok"] is False
         assert compare["error"]["code"] == "not_logged_in"
+
+        reviews = _tool_payload(await server.call_tool("get_seller_reviews", {"seller_id": "2200000001"}))
+        assert reviews["ok"] is False
+        assert reviews["error"]["code"] == "not_logged_in"
+
+        image = _tool_payload(await server.call_tool("get_item_image", {"item_id": "1234567890123"}))
+        assert image["ok"] is False
+        assert image["error"]["code"] == "not_logged_in"
     finally:
         await service.aclose()
 
@@ -84,6 +98,8 @@ class FakeClient:
         self.calls = 0
         self.detail_calls: list[str] = []
         self.details = details or {}
+        self.review_calls: list[dict[str, object]] = []
+        self.review_error: Exception | None = None
 
     async def search_page(self, query: SearchQuery) -> SearchResult:
         self.calls += 1
@@ -122,6 +138,52 @@ class FakeClient:
             tags=["验货宝"],
             seller=SellerInfo(nick="卖家", id="2200000001", extra={"seller_extra": True}),
             extra={"item": {"source": "fixture"}},
+            fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+    async def get_seller_reviews(
+        self,
+        seller_id: str,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        review_filter: str = "all",
+    ) -> SellerReviewsResult:
+        self.review_calls.append(
+            {
+                "seller_id": seller_id,
+                "page": page,
+                "page_size": page_size,
+                "review_filter": review_filter,
+            }
+        )
+        if self.review_error is not None:
+            raise self.review_error
+        negative = review_filter == "negative"
+        return SellerReviewsResult(
+            seller_id=seller_id,
+            filter=review_filter,  # type: ignore[arg-type]
+            page=page,
+            page_size=page_size,
+            total=5,
+            returned=1,
+            has_more=page * page_size < 5,
+            reviews=[
+                SellerReview(
+                    id="review-1",
+                    rating="negative" if negative else "positive",
+                    rate_code=0 if negative else 1,
+                    content="公开评价内容",
+                    created_at="2026-01-01 10:00:00",
+                    role="buyer",
+                    tags=["买家"],
+                    item_id="11111",
+                )
+            ],
+            tabs=[
+                ReviewTab(name="全部", type=0),
+                ReviewTab(name="差评", type=2, count=1),
+            ],
             fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
 
@@ -239,9 +301,7 @@ async def test_mcp_batch_details_dedupes_hides_raw_extra_and_uses_cache(store) -
                 },
             )
         )
-        second = _tool_payload(
-            await server.call_tool("get_item_details", {"item_ids": ["11111"]})
-        )
+        second = _tool_payload(await server.call_tool("get_item_details", {"item_ids": ["11111"]}))
     finally:
         await service.aclose()
 
@@ -325,9 +385,7 @@ async def test_mcp_batch_details_returns_error_when_all_failed(store) -> None:
     service = XianyuService(store, FakeClient())  # type: ignore[arg-type]
     server = build_mcp_server(service)
     try:
-        result = _tool_payload(
-            await server.call_tool("get_item_details", {"item_ids": ["99999999999"]})
-        )
+        result = _tool_payload(await server.call_tool("get_item_details", {"item_ids": ["99999999999"]}))
     finally:
         await service.aclose()
 
@@ -374,10 +432,7 @@ def _compare_detail(
         price=price,
         condition=condition,
         attributes=[ItemAttribute(name=name, value=value) for name, value in attributes],
-        images=[
-            {"url": f"https://img.example.com/{item_id}-{index}.jpg"}
-            for index in range(images)
-        ],
+        images=[{"url": f"https://img.example.com/{item_id}-{index}.jpg"} for index in range(images)],
         seller=SellerInfo(nick=f"卖家{item_id}"),
         extra={"item": {"source": "fixture"}},
         fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
@@ -406,9 +461,7 @@ async def test_mcp_compare_items_returns_ranking_attributes_and_differences(stor
     service = XianyuService(store, fake)  # type: ignore[arg-type]
     server = build_mcp_server(service)
     try:
-        result = _tool_payload(
-            await server.call_tool("compare_items", {"item_ids": ["11111", "22222"]})
-        )
+        result = _tool_payload(await server.call_tool("compare_items", {"item_ids": ["11111", "22222"]}))
     finally:
         await service.aclose()
 
@@ -467,9 +520,7 @@ async def test_mcp_compare_items_validates_count(store) -> None:
     service = XianyuService(store, FakeClient())  # type: ignore[arg-type]
     server = build_mcp_server(service)
     try:
-        too_few = _tool_payload(
-            await server.call_tool("compare_items", {"item_ids": ["11111"]})
-        )
+        too_few = _tool_payload(await server.call_tool("compare_items", {"item_ids": ["11111"]}))
         too_many = _tool_payload(
             await server.call_tool(
                 "compare_items",
@@ -483,3 +534,192 @@ async def test_mcp_compare_items_validates_count(store) -> None:
     assert too_few["error"]["code"] == "invalid_argument"
     assert too_many["ok"] is False
     assert too_many["error"]["code"] == "invalid_argument"
+
+
+async def test_mcp_seller_reviews_supports_negative_filter_and_item_resolution(store) -> None:
+    fake = FakeClient()
+    service = XianyuService(store, fake)  # type: ignore[arg-type]
+    server = build_mcp_server(service)
+    try:
+        by_seller = _tool_payload(
+            await server.call_tool(
+                "get_seller_reviews",
+                {
+                    "seller_id": "2200000001",
+                    "filter": "negative",
+                    "page": 1,
+                    "page_size": 5,
+                },
+            )
+        )
+        by_item = _tool_payload(
+            await server.call_tool(
+                "get_seller_reviews",
+                {"item_id": "11111", "filter": "positive"},
+            )
+        )
+    finally:
+        await service.aclose()
+
+    assert by_seller["ok"] is True
+    assert by_seller["seller_id"] == "2200000001"
+    assert by_seller["filter"] == "negative"
+    assert by_seller["resolved_from"] == "seller_id"
+    assert by_seller["tabs"] == [
+        {"name": "全部", "type": 0, "count": None},
+        {"name": "差评", "type": 2, "count": 1},
+    ]
+    assert by_seller["reviews"][0]["rating"] == "negative"
+    assert by_seller["reviews"][0]["role"] == "buyer"
+    assert "raterUserNick" not in by_seller["reviews"][0]
+    assert "raterHeadImg" not in by_seller["reviews"][0]
+
+    assert by_item["ok"] is True
+    assert by_item["seller_id"] == "2200000001"
+    assert by_item["resolved_from"] == "item_id"
+    assert fake.detail_calls == ["11111"]
+    assert fake.review_calls == [
+        {
+            "seller_id": "2200000001",
+            "page": 1,
+            "page_size": 5,
+            "review_filter": "negative",
+        },
+        {
+            "seller_id": "2200000001",
+            "page": 1,
+            "page_size": 20,
+            "review_filter": "positive",
+        },
+    ]
+
+
+async def test_mcp_seller_reviews_reports_validation_and_cooldown(store) -> None:
+    fake = FakeClient()
+    service = XianyuService(store, fake)  # type: ignore[arg-type]
+    server = build_mcp_server(service)
+    try:
+        no_reference = _tool_payload(await server.call_tool("get_seller_reviews", {}))
+        bad_filter = _tool_payload(
+            await server.call_tool(
+                "get_seller_reviews",
+                {"seller_id": "2200000001", "filter": "with_images"},
+            )
+        )
+        bad_page = _tool_payload(
+            await server.call_tool(
+                "get_seller_reviews",
+                {"seller_id": "2200000001", "page_size": 21},
+            )
+        )
+        assert fake.review_calls == []
+
+        fake.review_error = RiskControlError("RGV587")
+        first_risk = _tool_payload(
+            await server.call_tool(
+                "get_seller_reviews",
+                {"seller_id": "2200000001", "page_size": 1},
+            )
+        )
+        second_risk = _tool_payload(
+            await server.call_tool(
+                "get_seller_reviews",
+                {"seller_id": "2200000001", "page_size": 2},
+            )
+        )
+    finally:
+        await service.aclose()
+
+    assert no_reference["ok"] is False
+    assert no_reference["error"]["code"] == "invalid_argument"
+    assert bad_filter["ok"] is False
+    assert bad_filter["error"]["code"] == "invalid_argument"
+    assert bad_page["ok"] is False
+    assert bad_page["error"]["code"] == "invalid_argument"
+    assert first_risk["ok"] is False
+    assert first_risk["error"]["code"] == "risk_cooldown"
+    assert "评价请求已暂停" in first_risk["error"]["message"]
+    assert second_risk["error"]["code"] == "risk_cooldown"
+    assert len(fake.review_calls) == 1
+
+
+async def test_mcp_item_image_returns_content_but_detail_stays_metadata_only(store) -> None:
+    image_bytes = b"\xff\xd8\xff\xe0fake-mcp-image"
+    detail = ItemDetail(
+        id="1234567890123",
+        title="带图片的商品",
+        url="https://www.goofish.com/item?id=1234567890123",
+        images=[
+            DetailImage(url="http://img.alicdn.com/one.jpg", width=1000),
+            DetailImage(url="http://img.alicdn.com/two.jpg", width=800),
+        ],
+        seller=SellerInfo(nick="卖家", id="2200000001"),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    fake = FakeClient({"1234567890123": detail})
+    loaded: list[str] = []
+
+    async def loader(url: str) -> DownloadedImage:
+        loaded.append(url)
+        return DownloadedImage(
+            url=url,
+            fetch_url="https://img.alicdn.com/two.jpg_960x960q85.jpg",
+            data=image_bytes,
+            mime_type="image/jpeg",
+            resized=True,
+        )
+
+    service = XianyuService(store, fake, image_loader=loader)  # type: ignore[arg-type]
+    server = build_mcp_server(service)
+    try:
+        result = await server.call_tool(
+            "get_item_image",
+            {"item_id": "1234567890123", "index": 1},
+        )
+        metadata = json.loads(result.content[0].text)
+        image_block = result.content[1]
+
+        detail_result = _tool_payload(
+            await server.call_tool(
+                "get_item_detail",
+                {"item_id": "1234567890123"},
+            )
+        )
+        bad_index = _tool_payload(
+            await server.call_tool(
+                "get_item_image",
+                {"item_id": "1234567890123", "index": 2},
+            )
+        )
+    finally:
+        await service.aclose()
+
+    assert len(result.content) == 2
+    assert result.content[0].type == "text"
+    assert metadata["ok"] is True
+    assert metadata["item_id"] == "1234567890123"
+    assert metadata["title"] == "带图片的商品"
+    assert metadata["index"] == 1
+    assert metadata["image_count"] == 2
+    assert metadata["image_url"] == "http://img.alicdn.com/two.jpg"
+    assert metadata["mime_type"] == "image/jpeg"
+    assert metadata["bytes"] == len(image_bytes)
+    assert metadata["resized"] is True
+    assert image_block.type == "image"
+    assert image_block.mime_type == "image/jpeg"
+    assert base64.b64decode(image_block.data) == image_bytes
+    assert loaded == ["http://img.alicdn.com/two.jpg"]
+
+    assert detail_result["ok"] is True
+    detail_images = detail_result["item"]["images"]
+    assert [image["url"] for image in detail_images] == [
+        "http://img.alicdn.com/one.jpg",
+        "http://img.alicdn.com/two.jpg",
+    ]
+    assert all("data" not in image for image in detail_images)
+    assert "base64" not in json.dumps(detail_result)
+    assert fake.detail_calls == ["1234567890123"]
+
+    assert bad_index["ok"] is False
+    assert bad_index["error"]["code"] == "invalid_argument"
+    assert len(loaded) == 1

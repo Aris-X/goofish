@@ -176,9 +176,7 @@ def summarize_item(detail: ItemDetail, *, now: datetime | None = None) -> ItemIn
         saving_percent = _percent((original - current) / original * 100)
 
     is_range = bool(
-        detail.min_price is not None
-        and detail.max_price is not None
-        and detail.max_price > detail.min_price
+        detail.min_price is not None and detail.max_price is not None and detail.max_price > detail.min_price
     )
 
     missing: list[str] = []
@@ -246,9 +244,7 @@ def summarize_item(detail: ItemDetail, *, now: datetime | None = None) -> ItemIn
 def _single_price(detail: ItemDetail) -> tuple[float | None, str | None]:
     current = _positive_price(detail.price)
     is_range = bool(
-        detail.min_price is not None
-        and detail.max_price is not None
-        and detail.max_price > detail.min_price
+        detail.min_price is not None and detail.max_price is not None and detail.max_price > detail.min_price
     )
     if is_range:
         return None, "价格是一个区间，不能作为单值参与排名"
@@ -406,9 +402,7 @@ def compare_details(details: Sequence[ItemDetail]) -> ComparisonResult:
         caveats.append("成色不一致，价格差异可能同时包含成色因素。")
     if price.unranked:
         caveats.append("部分商品缺少单值正数价格（缺失、零价或价格区间），未参与价格排名与价差计算。")
-    partial_fields = [
-        field.label for field in fields if 0 < field.present_count < len(unique)
-    ]
+    partial_fields = [field.label for field in fields if 0 < field.present_count < len(unique)]
     if partial_fields:
         labels = "、".join(partial_fields)
         caveats.append(f"以下字段只在部分商品上有值，不能据此推断相同或不同：{labels}。")

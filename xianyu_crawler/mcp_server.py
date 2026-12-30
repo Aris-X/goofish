@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -28,6 +30,9 @@ INSTRUCTIONS = """\
 - get_item_detail：获取单个商品的完整公开详情与卖家公开资料。
 - get_item_details：一次获取最多 10 个商品的详情，适合查看搜索候选。
 - compare_items：对比 2-5 个商品的价格、属性与公开字段。
+- get_seller_reviews：获取卖家主页的公开评价（可能同时含买家与卖家角色）；
+  filter 可选 all / positive / negative，支持翻页。
+- get_item_image：按需查看商品的一张图片，返回 MCP 图片内容；一次只取一张。
 
 搜索、抓取和详情响应中的 insights 都是基于本次已获取数据的本地计算。
 价格统计只代表返回样本，不代表闲鱼整体行情；缺失字段不会被当成负面结论。
@@ -39,16 +44,21 @@ INSTRUCTIONS = """\
 - 遇到 RGV587 请让用户在 GUI 中打开浏览器验证；验证窗口会先尝试自动处理滑块，失败后再手动完成。
 - 详情接口触发人机校验后，服务会进入冷却并返回 risk_cooldown；不要在冷却期内反复调用，
   请提示用户在 GUI 的详情弹层中完成“在浏览器中验证”。
+- 卖家评价接口如果返回 risk_cooldown，请等待冷却结束后再试，冷却期内不要重试；
+  评价查询不能通过详情验证弹层恢复。
 - get_item_details 与 compare_items 按顺序请求、最多 10/5 个商品，遇风控或登录失效会立即停止；
   不要用并行调用绕过限制。
 - 请保持默认节流，不要并发高频抓取。
 - 返回的 URL 指向闲鱼商品页，引用数据时请附上链接。
 - 详情只包含公开商品信息与卖家公开资料，不包含联系方式、聊天记录或买家信息。
+- 评价结果不包含评价人昵称、头像、IP 等身份信息；role 为 buyer 表示买家给卖家的评价，
+  seller 表示卖家给买家的评价。
+  差评筛选（filter=negative）返回非好评内容，可作为风险线索，但不能仅凭评价数量下结论。
+- get_item_detail 等详情工具只返回图片 URL 元数据，不返回图片本体。只有用户明确要求查看图片，
+  或确实需要视觉判断时才调用 get_item_image；每次只取一张，不要自动遍历全部图片，避免图片占用过多上下文。
 """
 
-_STOP_ERROR_CODES = frozenset(
-    {"risk_cooldown", "risk_control", "not_logged_in", "session_expired"}
-)
+_STOP_ERROR_CODES = frozenset({"risk_cooldown", "risk_control", "not_logged_in", "session_expired"})
 
 
 def _error(code: str, message: str) -> dict[str, Any]:
@@ -258,6 +268,8 @@ def build_mcp_server(service: XianyuService | None = None):
             "属性标签、浏览/想要/收藏数、发布时间、商品状态与卖家公开资料；"
             "未单独映射的公开字段放在 extra 中。不包含联系方式、聊天记录或买家信息。"
             "同时返回 insights：发布天数、相对页面原价的差额、描述/图片/属性数量和数据缺口提示。"
+            "图片只以 images 元数据中的 URL 和尺寸返回，不包含图片本体；如需查看图片，"
+            "请在用户明确要求后单独调用 get_item_image，且每次只取一张。"
             "遇到 risk_cooldown 时不要在短时间内反复调用，请让用户在 GUI 详情弹层点击"
             "“在浏览器中验证”（会先自动处理滑块，失败时可手动完成），完成后再重试。"
         ),
@@ -318,15 +330,16 @@ def build_mcp_server(service: XianyuService | None = None):
             return _error("internal_error", f"批量获取商品详情失败：{type(exc).__name__}")
 
         now = datetime.now(timezone.utc)
-        items = [
-            _detail_profile(detail, include_extra=include_extra, now=now)
-            for detail in details
-        ]
+        items = [_detail_profile(detail, include_extra=include_extra, now=now) for detail in details]
         if not items:
-            primary = failures[0]["error"] if failures else {
-                "code": "invalid_argument",
-                "message": "没有可获取的商品 ID。",
-            }
+            primary = (
+                failures[0]["error"]
+                if failures
+                else {
+                    "code": "invalid_argument",
+                    "message": "没有可获取的商品 ID。",
+                }
+            )
             payload: dict[str, Any] = {
                 "ok": False,
                 "error": primary,
@@ -399,14 +412,135 @@ def build_mcp_server(service: XianyuService | None = None):
         comparison = compare_details(details)
         return {
             "ok": True,
-            "items": [
-                _detail_profile(detail, include_extra=False, now=now)
-                for detail in details
-            ],
+            "items": [_detail_profile(detail, include_extra=False, now=now) for detail in details],
             "comparison": comparison.model_dump(mode="json"),
             "failures": failures,
             "stopped": stopped,
         }
+
+    @server.tool(
+        name="get_seller_reviews",
+        description=(
+            "获取卖家主页的公开评价列表（信用及评价，可能同时含买家与卖家角色）。"
+            "优先传 get_item_detail 返回的 seller.id；"
+            "如果只有商品 ID 或商品链接，可以传 item_id（会额外请求一次商品详情来解析卖家）。"
+            "filter 支持 all（全部）、positive（好评）、negative（差评/非好评）；page 从 1 开始（1-100），"
+            "page_size 为 1-20。响应包含 total、returned、has_more、"
+            "tabs（页面可见的评价标签及数量）和 reviews；"
+            "每条评价包含评分、内容、时间、role（buyer=买家给卖家的评价，seller=卖家给买家的评价）、标签、"
+            "图片 URL、追评等。不包含评价人昵称、头像、IP 等身份信息。"
+            "遇到 risk_cooldown 时请等待冷却结束后再试，不要在冷却期内反复调用。"
+        ),
+    )
+    async def get_seller_reviews(
+        seller_id: str | None = None,
+        item_id: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+        filter: str = "all",
+    ) -> dict[str, Any]:
+        try:
+            if filter not in {"all", "positive", "negative"}:
+                raise ValueError("filter 必须是 all、positive 或 negative")
+            if page < 1 or page > 100:
+                raise ValueError("page 必须在 1 到 100 之间")
+            if page_size < 1 or page_size > 20:
+                raise ValueError("page_size 必须在 1 到 20 之间")
+            seller_ref = (seller_id or "").strip()
+            item_ref = (item_id or "").strip()
+            if not seller_ref and not item_ref:
+                raise ValueError("请提供 seller_id 或 item_id")
+            if not service.store.is_authenticated:
+                return _error(
+                    "not_logged_in",
+                    "尚未登录闲鱼。请先在 GUI 中登录，或导入有效的登录 Cookie。",
+                )
+
+            resolved_from = "seller_id"
+            if not seller_ref:
+                detail = await service.get_detail(item_ref)
+                if not detail.seller.id:
+                    raise XianyuError(
+                        "该商品详情中没有卖家 ID，无法查询卖家评价。",
+                        code="invalid_argument",
+                        status_code=422,
+                    )
+                seller_ref = detail.seller.id
+                resolved_from = "item_id"
+
+            result = await service.get_seller_reviews(
+                seller_ref,
+                page=page,
+                page_size=page_size,
+                review_filter=filter,
+            )
+        except XianyuError as exc:
+            return _error(exc.code, exc.message)
+        except (ValidationError, ValueError) as exc:
+            return _error("invalid_argument", _validation_message(exc))
+        except Exception as exc:  # noqa: BLE001 - MCP 工具应返回可读错误
+            logger.exception("get_seller_reviews failed")
+            return _error("internal_error", f"获取卖家评价失败：{type(exc).__name__}")
+
+        return {
+            "ok": True,
+            **result.model_dump(mode="json"),
+            "resolved_from": resolved_from,
+        }
+
+    @server.tool(
+        name="get_item_image",
+        description=(
+            "按需查看商品的一张公开图片，返回 MCP 图片内容（ImageContent）以及序号、总数、URL 等文字说明。"
+            "item_id 可传商品 ID 或商品链接；index 是 get_item_detail 的 images 数组序号，从 0 开始。"
+            "每次只下载并返回一张图。详情工具只给出图片 URL 元数据；只有用户明确要求查看外观、成色或细节，"
+            "或者确实需要视觉信息时，才调用本工具。不要在每次查看详情后自动调用，也不要一次遍历全部图片。"
+            "图片优先使用 960px 小图以控制上下文体积；index 超出范围会返回 invalid_argument。"
+        ),
+    )
+    async def get_item_image(item_id: str, index: int = 0):
+        # 成功时返回 CallToolResult（文本元数据 + ImageContent），错误时返回结构化 dict。
+        # 故意不写返回类型注解，避免把混合结果误当成仅结构化输出。
+        from mcp.types import CallToolResult, ImageContent, TextContent
+
+        try:
+            if not service.store.is_authenticated:
+                return _error(
+                    "not_logged_in",
+                    "尚未登录闲鱼。请先在 GUI 中登录，或导入有效的登录 Cookie。",
+                )
+            payload = await service.get_item_image(item_id, index)
+        except XianyuError as exc:
+            return _error(exc.code, exc.message)
+        except (ValidationError, ValueError) as exc:
+            return _error("invalid_argument", _validation_message(exc))
+        except Exception as exc:  # noqa: BLE001 - MCP 工具应返回可读错误
+            logger.exception("get_item_image failed")
+            return _error("internal_error", f"获取商品图片失败：{type(exc).__name__}")
+
+        metadata = {
+            "ok": True,
+            "item_id": payload.item_id,
+            "title": payload.title,
+            "index": payload.index,
+            "image_count": payload.image_count,
+            "image_url": payload.image_url,
+            "fetch_url": payload.fetch_url,
+            "mime_type": payload.mime_type,
+            "bytes": len(payload.data),
+            "resized": payload.resized,
+            "note": "这是按需返回的单张商品图片；不要自动遍历或批量拉取其余图片。",
+        }
+        return CallToolResult(
+            content=[
+                TextContent(type="text", text=json.dumps(metadata, ensure_ascii=False)),
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(payload.data).decode("ascii"),
+                    mime_type=payload.mime_type,
+                ),
+            ]
+        )
 
     return server
 

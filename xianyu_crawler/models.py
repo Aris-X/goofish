@@ -302,6 +302,95 @@ class ItemDetail(BaseModel):
     fetched_at: datetime
 
 
+ReviewRating = Literal["positive", "negative", "unknown"]
+ReviewRole = Literal["buyer", "seller"]
+ReviewFilter = Literal["all", "positive", "negative"]
+
+
+class ReviewDimension(BaseModel):
+    """卖家评价中的一个细分维度。"""
+
+    tag: str | None = None
+    description: str | None = None
+
+
+class ReviewAppend(BaseModel):
+    """评价后的追评。"""
+
+    label: str | None = None
+    content: str | None = None
+    images: list[str] = Field(default_factory=list)
+
+
+class ReviewFollowUp(BaseModel):
+    """评价下的补充内容（页面上的追加回复）。"""
+
+    content: str | None = None
+    created_at: str | None = None
+    role: ReviewRole | None = None
+    tags: list[str] = Field(default_factory=list)
+    images: list[str] = Field(default_factory=list)
+
+
+class SellerReview(BaseModel):
+    """卖家主页公开的单条评价；不包含评价人昵称、头像或 IP 等身份信息。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str | None = None
+    rating: ReviewRating = "unknown"
+    rate_code: int | None = None
+    content: str | None = None
+    created_at: str | None = None
+    role: ReviewRole | None = None
+    tags: list[str] = Field(default_factory=list)
+    images: list[str] = Field(default_factory=list)
+    item_id: str | None = None
+    dimensions: list[ReviewDimension] = Field(default_factory=list)
+    append_reviews: list[ReviewAppend] = Field(default_factory=list)
+    follow_up: ReviewFollowUp | None = None
+
+
+class ReviewTab(BaseModel):
+    """评价接口返回的可见页签（如全部、好评、有图）。"""
+
+    name: str
+    type: int | None = None
+    count: int | None = None
+
+
+class SellerReviewsResult(BaseModel):
+    """卖家评价列表的一页结果，以及分页和可见页签信息。"""
+
+    seller_id: str
+    filter: ReviewFilter = "all"
+    page: int
+    page_size: int
+    total: int | None = None
+    returned: int = 0
+    has_more: bool = False
+    reviews: list[SellerReview] = Field(default_factory=list)
+    tabs: list[ReviewTab] = Field(default_factory=list)
+    fetched_at: datetime
+    elapsed_ms: int = 0
+
+
+class ItemImagePayload(BaseModel):
+    """按需下载后的一张商品图片；MCP 层负责转成 ImageContent。"""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    item_id: str
+    title: str | None = None
+    index: int
+    image_count: int
+    image_url: str
+    fetch_url: str
+    mime_type: str
+    data: bytes
+    resized: bool = False
+
+
 class SessionStatus(BaseModel):
     """展示给 GUI / MCP 的会话状态；不包含完整凭据。"""
 

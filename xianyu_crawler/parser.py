@@ -18,20 +18,29 @@ from .models import (
     Item,
     ItemAttribute,
     ItemDetail,
+    ReviewAppend,
+    ReviewDimension,
+    ReviewFollowUp,
+    ReviewTab,
     SearchResult,
     SellerInfo,
+    SellerReview,
+    SellerReviewsResult,
 )
 
 SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
 SEARCH_VERSION = "1.0"
 DETAIL_API = "mtop.taobao.idle.pc.detail"
 DETAIL_VERSION = "1.0"
+RATE_LIST_API = "mtop.idle.web.trade.rate.list"
+RATE_LIST_VERSION = "1.0"
 APP_KEY = "34839810"
 H5_JSV = "2.7.2"
 ITEM_URL = "https://www.goofish.com/item?id={item_id}"
 
 # 与页面筛选器的取值保持一致。
 SORT_KEYS = ("default", "newest", "price_asc", "price_desc", "reduce")
+REVIEW_FILTER_TO_RATE_TYPE = {"all": 0, "positive": 1, "negative": 2}
 
 _TAG_TEXT_KEYS = ("text", "tagText", "textContent", "name", "label", "title")
 
@@ -106,6 +115,46 @@ def build_detail_data(item_id: str) -> dict[str, Any]:
     if not item_id.isdigit():
         raise ValueError("商品 ID 必须为数字")
     return {"itemId": item_id}
+
+
+def build_rate_list_data(
+    seller_id: str,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    review_filter: str = "all",
+) -> dict[str, Any]:
+    """构造卖家评价列表请求的 ``data`` 对象。
+
+    ``rateType`` 的页面取值：0=全部，1=好评，2=差评/非好评。
+    网页的“有图”“来自买家”等页签使用其他值，不作为本工具的固定筛选。
+    """
+
+    seller = str(seller_id).strip()
+    if not re.fullmatch(r"\d{5,24}", seller):
+        raise ValueError("卖家 ID 必须为 5 到 24 位数字")
+    if review_filter not in REVIEW_FILTER_TO_RATE_TYPE:
+        raise ValueError("评价筛选仅支持 all、positive 或 negative")
+    try:
+        page_number = int(page)
+        rows_per_page = int(page_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("page 与 page_size 必须为整数") from exc
+    if not 1 <= page_number <= 100:
+        raise ValueError("page 必须在 1 到 100 之间")
+    if not 1 <= rows_per_page <= 20:
+        raise ValueError("page_size 必须在 1 到 20 之间")
+
+    return {
+        "rateType": REVIEW_FILTER_TO_RATE_TYPE[review_filter],
+        "ratedUid": seller,
+        "raterType": 0,
+        "rowsPerPage": rows_per_page,
+        "pageNumber": page_number,
+        "foldFlag": 0,
+        "fishAdCode": "330110",
+        "extraTag": "",
+    }
 
 
 def parse_search_response(
@@ -567,6 +616,223 @@ def _extract_video_url(raw: Any) -> str | None:
     return _normalize_url(_to_str(raw or "")) or None
 
 
+def parse_rate_list_response(
+    payload: dict[str, Any],
+    *,
+    seller_id: str,
+    page: int,
+    page_size: int,
+    review_filter: str = "all",
+    elapsed_ms: int = 0,
+    fetched_at: datetime | None = None,
+) -> SellerReviewsResult:
+    """把卖家评价列表响应解析为稳定的模型。"""
+
+    if not isinstance(payload, dict):
+        raise ValueError("评价响应格式异常")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("评价响应缺少 data")
+
+    raw_cards = data.get("cardList")
+    entries = raw_cards if isinstance(raw_cards, list) else []
+    reviews: list[SellerReview] = []
+    seen: set[str] = set()
+    for entry in entries:
+        review = parse_seller_review(entry)
+        if review is None:
+            continue
+        if review_filter == "negative" and review.rating == "positive":
+            continue
+        if review_filter == "positive" and review.rating != "positive":
+            continue
+        if review.id:
+            if review.id in seen:
+                continue
+            seen.add(review.id)
+        reviews.append(review)
+
+    raw_tabs = data.get("rateTabDOList")
+    tab_entries = raw_tabs if isinstance(raw_tabs, list) else []
+    tabs: list[ReviewTab] = []
+    seen_tabs: set[tuple[str, int | None]] = set()
+    for entry in tab_entries:
+        if not isinstance(entry, dict):
+            continue
+        name = _clean_text(entry.get("tabName") or "")
+        if not name:
+            continue
+        tab_type = _to_int(entry.get("tabType"))
+        marker = (name, tab_type)
+        if marker in seen_tabs:
+            continue
+        seen_tabs.add(marker)
+        tabs.append(
+            ReviewTab(
+                name=name,
+                type=tab_type,
+                count=_to_int(entry.get("tabCount")),
+            )
+        )
+
+    return SellerReviewsResult(
+        seller_id=str(seller_id),
+        filter=review_filter,  # type: ignore[arg-type]
+        page=page,
+        page_size=page_size,
+        total=_to_int(data.get("totalCount")),
+        returned=len(reviews),
+        has_more=_to_bool(data.get("nextPage")),
+        reviews=reviews,
+        tabs=tabs,
+        fetched_at=fetched_at or datetime.now(timezone.utc),
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def parse_seller_review(entry: Any) -> SellerReview | None:
+    """解析一张评价卡片；只保留公开评价内容，不返回评价人身份字段。"""
+
+    if not isinstance(entry, dict):
+        return None
+    card_type = _to_int(entry.get("cardType"))
+    if card_type is not None and card_type != 1040:
+        return None
+
+    data = entry.get("cardData")
+    if not isinstance(data, dict):
+        data = entry
+    if not data:
+        return None
+
+    rate_code = _to_int(data.get("rate"))
+    rating = _review_rating(rate_code)
+    tags = _parse_rate_tags(data.get("rateTagList"))
+    content = _clean_multiline(data.get("feedback") or "") or None
+    images = _normalize_url_list(data.get("pictCdnUrlList") or data.get("picUrls"))
+    created_at = _clean_text(data.get("gmtCreate") or data.get("gmtCreateStr") or "") or None
+    dimensions = _parse_review_dimensions(data.get("dimensionContext"))
+    append_reviews = _parse_review_appends(data.get("appendRateList"))
+    follow_up = _parse_review_follow_up(data.get("hostAppendRate"))
+    item_number = _to_int(data.get("itemId"))
+    review_id = _to_str(data.get("rateId")) or None
+
+    if not any(
+        (
+            review_id,
+            content,
+            images,
+            append_reviews,
+            follow_up,
+            dimensions,
+            rate_code is not None,
+        )
+    ):
+        return None
+
+    return SellerReview(
+        id=review_id,
+        rating=rating,
+        rate_code=rate_code,
+        content=content,
+        created_at=created_at,
+        role=_review_role(tags),
+        tags=tags,
+        images=images,
+        item_id=str(item_number) if item_number is not None and item_number > 0 else None,
+        dimensions=dimensions,
+        append_reviews=append_reviews,
+        follow_up=follow_up,
+    )
+
+
+def _review_rating(rate_code: int | None) -> str:
+    if rate_code is None:
+        return "unknown"
+    return "positive" if rate_code >= 1 else "negative"
+
+
+def _review_role(tags: list[str]) -> str | None:
+    if any("买家" in tag for tag in tags):
+        return "buyer"
+    if any("卖家" in tag for tag in tags):
+        return "seller"
+    return None
+
+
+def _parse_rate_tags(raw: Any) -> list[str]:
+    entries = raw if isinstance(raw, list) else []
+    tags: list[str] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            text = _clean_text(entry)
+        elif isinstance(entry, dict):
+            text = _clean_text(entry.get("text") or entry.get("tagName") or entry.get("name") or "")
+        else:
+            continue
+        if text and text not in tags:
+            tags.append(text)
+    return tags
+
+
+def _normalize_url_list(raw: Any) -> list[str]:
+    entries = raw if isinstance(raw, list) else [raw] if isinstance(raw, str) else []
+    urls: list[str] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            value = entry.get("url") or entry.get("picUrl") or entry.get("src") or ""
+        else:
+            value = entry
+        url = _normalize_url(_to_str(value))
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _parse_review_dimensions(raw: Any) -> list[ReviewDimension]:
+    entries = raw if isinstance(raw, list) else []
+    dimensions: list[ReviewDimension] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        tag = _clean_text(entry.get("tag") or entry.get("name") or "") or None
+        description = _clean_text(entry.get("desc") or entry.get("description") or "") or None
+        if tag or description:
+            dimensions.append(ReviewDimension(tag=tag, description=description))
+    return dimensions
+
+
+def _parse_review_appends(raw: Any) -> list[ReviewAppend]:
+    entries = raw if isinstance(raw, list) else []
+    appends: list[ReviewAppend] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        content = _clean_multiline(entry.get("feedback") or entry.get("content") or "") or None
+        images = _normalize_url_list(entry.get("picUrls") or entry.get("pictCdnUrlList"))
+        label = _clean_text(entry.get("desc") or "") or None
+        if content or images:
+            appends.append(ReviewAppend(label=label, content=content, images=images))
+    return appends
+
+
+def _parse_review_follow_up(raw: Any) -> ReviewFollowUp | None:
+    if not isinstance(raw, dict):
+        return None
+    content = _clean_multiline(raw.get("feedback") or "") or None
+    images = _normalize_url_list(raw.get("picUrls") or raw.get("pictCdnUrlList"))
+    if not content and not images:
+        return None
+    tags = _parse_rate_tags(raw.get("rateTagList"))
+    return ReviewFollowUp(
+        content=content,
+        created_at=_clean_text(raw.get("gmtCreate") or "") or None,
+        role=_review_role(tags),
+        tags=tags,
+        images=images,
+    )
+
+
 def _parse_seller(
     seller_raw: dict[str, Any],
     extra: dict[str, Any] | None = None,
@@ -945,6 +1211,16 @@ def _to_int(value: Any) -> int | None:
         return int(float(str(value).replace(",", "")))
     except (TypeError, ValueError):
         return None
+
+
+def _to_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return False
 
 
 def _to_float(value: Any) -> float | None:

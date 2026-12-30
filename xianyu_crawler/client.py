@@ -24,17 +24,21 @@ from .exceptions import (
     SessionExpiredError,
     XianyuApiError,
 )
-from .models import ItemDetail, SearchQuery, SearchResult
+from .models import ItemDetail, SearchQuery, SearchResult, SellerReviewsResult
 from .parser import (
     APP_KEY,
     DETAIL_API,
     DETAIL_VERSION,
     H5_JSV,
+    RATE_LIST_API,
+    RATE_LIST_VERSION,
     SEARCH_API,
     SEARCH_VERSION,
     build_detail_data,
+    build_rate_list_data,
     build_search_data,
     parse_item_detail,
+    parse_rate_list_response,
     parse_search_response,
 )
 from .session_store import SessionStore
@@ -148,6 +152,41 @@ class XianyuClient:
             return parse_item_detail(payload, item_id=item_id)
         except ValueError as exc:
             raise XianyuApiError(f"闲鱼商品详情返回格式异常：{exc}") from exc
+
+    async def get_seller_reviews(
+        self,
+        seller_id: str,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        review_filter: str = "all",
+    ) -> SellerReviewsResult:
+        """抓取卖家主页的公开评价列表（含不同角色，支持全部、好评、差评筛选）。"""
+
+        data = build_rate_list_data(
+            seller_id,
+            page=page,
+            page_size=page_size,
+            review_filter=review_filter,
+        )
+        payload, elapsed_ms = await self._request_mtop(
+            api=RATE_LIST_API,
+            version=RATE_LIST_VERSION,
+            data=data,
+            spm_cnt="a21ybx.personal.0.0",
+            label="卖家评价",
+        )
+        try:
+            return parse_rate_list_response(
+                payload,
+                seller_id=str(seller_id),
+                page=page,
+                page_size=page_size,
+                review_filter=review_filter,
+                elapsed_ms=elapsed_ms,
+            )
+        except ValueError as exc:
+            raise XianyuApiError(f"闲鱼卖家评价返回格式异常：{exc}") from exc
 
     async def _request_mtop(
         self,
@@ -305,6 +344,11 @@ def _risk_message(label: str) -> str:
             "闲鱼商品详情接口返回安全校验（RGV587）。请回到 GUI 的详情弹层点击"
             "“在浏览器中验证”，程序会先尝试自动处理滑块，失败时由你手动完成；"
             "如果仍失败，可以重新登录或稍后再试。"
+        )
+    if label == "卖家评价":
+        return (
+            "闲鱼卖家评价接口返回安全校验（RGV587）。为避免继续触发风控，请先暂停评价查询，"
+            "稍后再试或重新登录后再试。"
         )
     return (
         "闲鱼返回安全校验（RGV587）。请先在浏览器中手动登录闲鱼并完成页面提示的验证，然后回到本程序重新登录。"

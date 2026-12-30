@@ -317,3 +317,78 @@ def detail_payload() -> dict[str, object]:
             "configInfo": {"internal": "ignore"},
         },
     }
+
+
+@pytest.fixture
+def rate_payload() -> dict[str, object]:
+    def _review(
+        rate_id: int,
+        rate: int,
+        content: str,
+        tag: str,
+        **extra: object,
+    ) -> dict[str, object]:
+        card_data: dict[str, object] = {
+            "rateId": rate_id,
+            "rate": rate,
+            "feedback": content,
+            "gmtCreate": "2026-12-06 14:24:08",
+            "rateTagList": [{"text": tag}],
+            "raterUserNick": f"SECRET_NICK_{rate_id}",
+            "raterHeadImg": f"https://img.alicdn.com/SECRET_AVATAR_{rate_id}.jpg",
+            "ipAddress": f"SECRET_IP_{rate_id}",
+            "itemId": 1234567890123 if rate == 0 else 0,
+        }
+        card_data.update(extra)
+        return {"cardType": 1040, "cardData": card_data}
+
+    return {
+        "api": "mtop.idle.web.trade.rate.list",
+        "v": "1.0",
+        "ret": ["SUCCESS::调用成功"],
+        "data": {
+            "totalCount": "3",
+            "nextPage": "true",
+            "rateTabDOList": [
+                {"tabType": 0, "tabName": "全部"},
+                {"tabType": 1, "tabName": "好评", "tabCount": 2},
+                {"tabType": 3, "tabName": "有图", "tabCount": 1},
+                {"tabType": 1, "tabName": "好评", "tabCount": 2},
+                {"tabType": 4, "tabName": ""},
+            ],
+            "cardList": [
+                _review(
+                    9001,
+                    0,
+                    "描述不符，有瑕疵<br>和划痕 &amp; 污渍",
+                    "买家",
+                    pictCdnUrlList=[
+                        "//img.alicdn.com/review-1.jpg",
+                        "https://img.alicdn.com/review-2.jpg",
+                    ],
+                    dimensionContext=[
+                        {"tag": "描述相符", "desc": "较差"},
+                        {"tag": "沟通体验", "desc": "一般"},
+                    ],
+                    appendRateList=[
+                        {
+                            "desc": "3 天后追评",
+                            "feedback": "卖家仍未处理",
+                            "picUrls": ["//img.alicdn.com/append-1.jpg"],
+                        }
+                    ],
+                    hostAppendRate={
+                        "feedback": "已联系买家处理",
+                        "gmtCreate": "2026-12-07 10:00:00",
+                        "picUrls": ["//img.alicdn.com/reply-1.jpg"],
+                        "rateTagList": [{"text": "卖家"}],
+                        "raterUserNick": "SECRET_REPLIER",
+                    },
+                ),
+                _review(9002, 1, "沟通顺畅，发货很快", "卖家"),
+                # 与上一条 rateId 相同：解析时应按评价 ID 去重。
+                _review(9002, 1, "重复卡片", "卖家"),
+                {"cardType": 9999, "cardData": {"rateId": 9003, "rate": 0, "feedback": "非评价卡片"}},
+            ],
+        },
+    }
